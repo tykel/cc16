@@ -1,7 +1,10 @@
 ; cc16 Chip16 low-level runtime helpers
 ; ABI: r0..r3 args, r0 return, r0..r7 caller-saved, r8..re callee-saved, rf invariant SWSP.
+; Each helper lives in its own `.text.<name>` subsection for ld16 --gc-sections.
 
 ; Unsigned 16-bit division: r0 = r0 / r1, r2 = r0 % r1
+section .text.___udiv16
+    align 4
 ___udiv16:
     ldi r2, 0x0000
     ldi r3, 0x0000
@@ -27,18 +30,24 @@ ___udiv16:
     ret
 
 ; Unsigned 16-bit remainder: r0 = r0 % r1
+section .text.___urem16
+    align 4
 ___urem16:
     call ___udiv16
     mov r0, r2
     ret
 
 ; Return current software stack pointer (RF)
+section .text.___c16_get_sp
+    align 4
 ___c16_get_sp:
     mov r0, rf
     ret
 
 ; void *memcpy(void *dst, const void *src, size_t n)
 ; r0 = dst (preserved for return), r1 = src, r2 = n
+section .text._memcpy
+    align 4
 _memcpy:
 ___memcpy:
     mov r3, r0
@@ -66,6 +75,8 @@ ___memcpy:
 
 ; void *memset(void *dst, int c, size_t n)
 ; r0 = dst, r1 = byte value, r2 = n
+section .text._memset
+    align 4
 _memset:
 ___memset:
     mov r3, r0
@@ -93,6 +104,8 @@ ___memset:
 
 ; void *memmove(void *dst, const void *src, size_t n)
 ; Handles overlapping forward and backward copies safely.
+section .text._memmove
+    align 4
 _memmove:
 ___memmove:
     cmpi r2, 0x0000

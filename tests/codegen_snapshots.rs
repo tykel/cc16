@@ -118,3 +118,93 @@ fn snapshot_dead_internal_funcs_pruned() {
     );
     assert!(asm.contains("_main:"), "expected _main:\n{}", asm);
 }
+
+#[test]
+fn true_zero_byte_bss_and_gc_sections_and_map() {
+    let id = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cc16_ld16_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("bss_gc.c");
+    let rom = dir.join("bss_gc.c16");
+    let map = dir.join("bss_gc.map");
+    fs::write(
+        &src,
+        r#"
+#include <stdint.h>
+uint8_t huge_bss[16384];
+uint8_t unused_bss[8192];
+int unused_extern_func(int x) { return x * 7 + unused_bss[0]; }
+int main(void) {
+    huge_bss[1234] = 42;
+    return huge_bss[1234];
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CliOptions {
+        inputs: vec![src],
+        output: Some(rom.clone()),
+        map_path: Some(map.clone()),
+        mode: CompileMode::Link,
+        opt_level: OptLevel::O2,
+        ..CliOptions::default()
+    };
+    run_driver(&opts).unwrap();
+    let size = fs::metadata(&rom).unwrap().len();
+    let map_text = fs::read_to_string(&map).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    // 16 KiB zero-initialized global must occupy 0 bytes in ROM!
+    assert!(
+        size < 128,
+        "16 KiB .bss ROM must be tiny (got {} bytes):\n{}",
+        size,
+        map_text
+    );
+    assert!(map_text.contains("_huge_bss"), "{}", map_text);
+    assert!(
+        !map_text.contains("_unused_extern_func"),
+        "ld16 --gc-sections should drop unreachable extern function:\n{}",
+        map_text
+    );
+    assert!(
+        !map_text.contains("_unused_bss"),
+        "ld16 --gc-sections should drop unreachable .bss global:\n{}",
+        map_text
+    );
+}
+
+#[test]
+fn ram_overflow_caught_by_ld16() {
+    let id = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cc16_ovf_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("ovf.c");
+    let rom = dir.join("ovf.c16");
+    fs::write(
+        &src,
+        r#"
+#include <stdint.h>
+uint8_t way_too_big[65000];
+int main(void) { return way_too_big[0]; }
+"#,
+    )
+    .unwrap();
+
+    let opts = CliOptions {
+        inputs: vec![src],
+        output: Some(rom),
+        mode: CompileMode::Link,
+        opt_level: OptLevel::O2,
+        ..CliOptions::default()
+    };
+    let err = run_driver(&opts).unwrap_err();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        err.contains("RAM overflow") && err.contains("0xFDF0"),
+        "expected RAM overflow diagnostic, got:\n{}",
+        err
+    );
+}
+

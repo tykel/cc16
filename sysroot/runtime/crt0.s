@@ -1,6 +1,8 @@
 ; cc16 Chip16 C Runtime Startup (crt0)
-; Placed first at 0x0000 so both .c16 (via start __start) and --raw behave identically.
+; Placed first at 0x0000 via section .text.entry so both .c16 and --raw behave identically.
 
+section .text.entry
+    align 4
 start __start
 
 __start:

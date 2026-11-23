@@ -4,7 +4,6 @@ pub mod diag;
 pub mod driver;
 pub mod frontend;
 pub mod ir;
-pub mod o16;
 pub mod opt;
 pub mod pp;
 
