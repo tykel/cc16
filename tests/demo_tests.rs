@@ -494,47 +494,47 @@ fn worms_turn_taking_and_weapons_regression() {
     const TURN_AIRAIM: u16 = 2;
     const TURN_PROJECTILE: u16 = 3;
     const TURN_RETREAT: u16 = 4;
+    const TURN_SETTLE: u16 = 5;
 
     const WPN_BAZOOKA: u16 = 0;
     const WPN_GRENADE: u16 = 1;
     const WPN_SHOTGUN: u16 = 3;
     const WPN_DYNAMITE: u16 = 4;
     const WPN_AIRSTRIKE: u16 = 5;
+    const WPN_BAT: u16 = 6;
+    const NUM_WEAPONS: u16 = 7;
 
-    let worms_rom = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let worms_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("worms")
-        .join("worms.c16");
-    if !worms_rom.exists() {
+        .join("worms");
+    let worms_rom = worms_dir.join("worms.c16");
+    let worms_map = worms_dir.join("build").join("worms.map");
+    if !worms_rom.exists() || !worms_map.exists() {
         return;
     }
     let rom = std::fs::read(&worms_rom).expect("read worms.c16");
+    let map_text = std::fs::read_to_string(&worms_map).expect("read worms.map");
 
-    // Locate turn_timer (1800 = 0x0708) via unique initial-data signature in worms.c16
-    let payload = &rom[16..];
-    let sig: [u8; 32] = [
-        0x08, 0x07, 0x00, 0x00, // turn_timer = 1800
-        0x00, 0x00, 0x00, 0x00, // shotgun_shots = 0
-        0x00, 0x00, 0x00, 0x00, // active_worm_hurt = 0
-        0x02, 0x00, 0x00, 0x00, // winner_team = 2
-        0x18, 0x00, 0x00, 0x00, // aim_elev = 24
-        0x00, 0x00, 0x00, 0x00, // charge_pwr = 0
-        0x00, 0x01, 0x00, 0x00, // air_x = 256
-        0x46, 0x00, 0x00, 0x00, // air_y = 70
-    ];
-    let base = payload
-        .windows(sig.len())
-        .position(|w| w == sig)
-        .expect("locate worms turn-state block in worms.c16") as u16;
+    // Look up exact linked RAM addresses from ld16's worms.map
+    let find_sec = |sec_suffix: &str| -> u16 {
+        for line in map_text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 && parts[0].starts_with("0x") && parts[3].ends_with(sec_suffix) {
+                return u16::from_str_radix(&parts[0][2..], 16).expect("parse hex addr");
+            }
+        }
+        panic!("section ending with '{}' not found in worms.map", sec_suffix);
+    };
 
-    let addr_ammo = base - 48; // int16_t team_ammo[2][6]
-    let addr_cur_team = base - 16;
-    let addr_cur_worm = base - 12;
-    let addr_cur_wpn = base - 8;
-    let addr_turn_state = base - 4;
-    let addr_turn_timer = base;
-    let addr_shotgun_shots = base + 4;
+    let addr_worms = find_sec(".S_worms");
+    let addr_ammo = find_sec(".S_team_ammo");
+    let addr_cur_team = find_sec(".S_cur_team");
+    let addr_cur_worm = find_sec(".S_cur_worm");
+    let addr_cur_wpn = find_sec(".S_cur_wpn");
+    let addr_turn_state = find_sec(".S_turn_state");
+    let addr_turn_timer = find_sec(".S_turn_timer");
+    let addr_shotgun_shots = find_sec(".S_shotgun_shots");
 
     let step = |vm: &mut vm::Chip16Vm, pad: u16, budget: usize| {
         vm.write_u16(0xFFF0, pad);
@@ -550,7 +550,7 @@ fn worms_turn_taking_and_weapons_regression() {
     };
 
     let read_ammo = |vm: &vm::Chip16Vm, team: u16, wpn: u16| -> i16 {
-        vm.read_u16(addr_ammo + team * 12 + wpn * 2) as i16
+        vm.read_u16(addr_ammo + team * (NUM_WEAPONS * 2) + wpn * 2) as i16
     };
 
     // =========================================================================
@@ -571,8 +571,8 @@ fn worms_turn_taking_and_weapons_regression() {
     assert_eq!(vm.read_u16(addr_cur_wpn), WPN_BAZOOKA);
     let worm0 = vm.read_u16(addr_cur_worm);
 
-    // 1. Stress-test Select 24 times (4 full cycles): MUST NEVER yield turn!
-    for i in 1..=24u16 {
+    // 1. Stress-test Select 28 times (4 full cycles of 7 weapons): MUST NEVER yield turn!
+    for i in 1..=28u16 {
         tap(&mut vm, BTN_SELECT);
         assert_eq!(
             vm.read_u16(addr_cur_team),
@@ -594,7 +594,7 @@ fn worms_turn_taking_and_weapons_regression() {
         );
         assert_eq!(
             vm.read_u16(addr_cur_wpn),
-            i % 6,
+            i % NUM_WEAPONS,
             "Select #{} weapon wrap mismatch",
             i
         );
@@ -707,12 +707,46 @@ fn worms_turn_taking_and_weapons_regression() {
         "Blue should fall back to BAZ because AIR ammo is 0"
     );
 
-    // Cycle Select 5 times on Blue: MUST skip exhausted AIR (5) cleanly: 0->1->2->3->4->0
-    for &expected in &[1u16, 2, 3, 4, 0] {
+    // Cycle Select 6 times on Blue: MUST skip exhausted AIR (5) cleanly: 0->1->2->3->4->6->0
+    for &expected in &[1u16, 2, 3, 4, WPN_BAT, 0] {
         tap(&mut vm, BTN_SELECT);
         assert_eq!(vm.read_u16(addr_cur_wpn), expected);
         assert_eq!(vm.read_u16(addr_cur_team), 1);
         assert_eq!(vm.read_u16(addr_turn_state), TURN_ACTIVE);
+    }
+
+    // 5. Baseball Bat test on Blue: select BAT (5 presses skipping AIR -> 6), place Red worm 0
+    //    12px in front of active Blue worm, swing A, verify 30 dmg & 45-degree fast launch!
+    for _ in 0..5 {
+        tap(&mut vm, BTN_SELECT);
+    }
+    assert_eq!(vm.read_u16(addr_cur_wpn), WPN_BAT);
+    assert_eq!(read_ammo(&vm, 1, WPN_BAT), 2);
+    {
+        // Worm struct is 24 bytes: [0]=alive, [6]=facing, [8]=hp, [10]=x, [12]=y, [14]=vx, [16]=vy
+        let cur_w = vm.read_u16(addr_cur_worm);
+        let aw = addr_worms + cur_w * 24;
+        let facing = vm.read_u16(aw + 6) as i16;
+        let ax = vm.read_u16(aw + 10) as i16;
+        let ay = vm.read_u16(aw + 12) as i16;
+        // Position living Red worm 0 right in front of the bat (10px ahead)
+        let tw = addr_worms;
+        let hp_before = vm.read_u16(tw + 8) as i16;
+        vm.write_u16(tw + 0, 1); // alive
+        vm.write_u16(tw + 10, (ax + facing * 10 * 16) as u16);
+        vm.write_u16(tw + 12, ay as u16);
+        vm.write_u16(tw + 14, 0);
+        vm.write_u16(tw + 16, 0);
+        // Swing bat (single frame so we observe immediate launch velocity!)
+        step(&mut vm, BTN_A, 500_000);
+        assert_eq!(read_ammo(&vm, 1, WPN_BAT), 1, "BAT ammo should decrement 2 -> 1");
+        assert_eq!(vm.read_u16(addr_turn_state), TURN_SETTLE);
+        let hp_after = vm.read_u16(tw + 8) as i16;
+        let vx = vm.read_u16(tw + 14) as i16;
+        let vy = vm.read_u16(tw + 16) as i16;
+        assert_eq!(hp_after, (hp_before - 30).max(0), "BAT should deal 30 dmg");
+        assert_eq!(vx, facing * 56, "BAT should launch horizontally away at big-explosion speed");
+        assert!(vy <= -50 && vy >= -56, "BAT should launch upward at ~45 deg (got vy={})", vy);
     }
 
     // =========================================================================
@@ -873,4 +907,318 @@ fn demo_physics_runs_60fps_all_modes() {
         "expected >= 8 distinct colors in physics framebuffer, got {}",
         distinct
     );
+}
+
+#[test]
+fn worms_lzk_and_quadtree_non_exhaustion() {
+    const BTN_RIGHT: u16 = 1 << 3;
+    const BTN_START: u16 = 1 << 5;
+
+    let worms_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("worms");
+    let worms_rom = worms_dir.join("worms.c16");
+    let worms_map = worms_dir.join("build").join("worms.map");
+    if !worms_rom.exists() || !worms_map.exists() {
+        return;
+    }
+    let rom = std::fs::read(&worms_rom).expect("read worms.c16");
+    let map_text = std::fs::read_to_string(&worms_map).expect("read worms.map");
+
+    let find_sec = |sec_suffix: &str| -> u16 {
+        for line in map_text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 && parts[0].starts_with("0x") && parts[3].ends_with(sec_suffix) {
+                return u16::from_str_radix(&parts[0][2..], 16).expect("parse hex addr");
+            }
+        }
+        panic!("section ending with '{}' not found in worms.map", sec_suffix);
+    };
+
+    let addr_seed = find_sec("._level_seed");
+    let addr_leaf_used = find_sec("._leaf_used_cnt");
+    let addr_leaf_ov = find_sec("._qt_leaf_overflows");
+    let addr_dl_ov = find_sec("._qt_dl_overflows");
+    let addr_cam_x = find_sec(".S_cam_x");
+    let addr_cam_tx = find_sec(".S_cam_tx");
+    let snap_dir = std::env::var("WORMS_SNAP_DIR").ok();
+
+    let seeds: [u16; 10] = [
+        0x5330, 0x1337, 0xAAAA, 0xFFFF, 0xF00D, 0xDEAD, 0xBEEF, 0xCAFE, 0x3333, 0xABCD,
+    ];
+    let mut max_leaves_used = 0u16;
+
+    for (idx, &seed) in seeds.iter().enumerate() {
+        let mut vm = vm::Chip16Vm::from_c16(&rom).expect("load worms.c16");
+        vm.run_until_vblnk(4_000_000).expect("boot");
+
+        if idx == 0 {
+            if let Some(ref dir) = snap_dir {
+                let _ = std::fs::create_dir_all(dir);
+                write_ppm_as_png(&vm, Path::new(dir).join("title_lzk.ppm"));
+            }
+        }
+
+        // Inject exact seed and start match
+        vm.write_u16(addr_seed, seed);
+        vm.write_u16(0xFFF0, BTN_START);
+        vm.run_until_vblnk(5_000_000).expect("generate level");
+        vm.write_u16(0xFFF0, 0);
+        vm.run_until_vblnk(200_000).expect("first play render");
+
+        let leaves = vm.read_u16(addr_leaf_used);
+        let leaf_ov = vm.read_u16(addr_leaf_ov);
+        if leaves > max_leaves_used {
+            max_leaves_used = leaves;
+        }
+        assert_eq!(
+            leaf_ov, 0,
+            "seed 0x{:04X} exhausted quadtree leaf pool ({} overflows, {} leaves used)!",
+            seed, leaf_ov, leaves
+        );
+        assert!(
+            leaves <= 312,
+            "seed 0x{:04X} used {} leaves (>312), leaving insufficient crater reserve",
+            seed,
+            leaves
+        );
+
+        // Pan across all 5 camera bands (x=0..128) via START+RIGHT and verify 0 draw-list overflows
+        for _ in 0..30 {
+            vm.write_u16(0xFFF0, BTN_START | BTN_RIGHT);
+            vm.run_until_vblnk(500_000).expect("pan right");
+        }
+        // Snap camera fully right (cam_x = 128) and render 2 steady frames
+        vm.write_u16(addr_cam_x, 128);
+        vm.write_u16(addr_cam_tx, 128);
+        vm.write_u16(0xFFF0, BTN_START);
+        vm.run_until_vblnk(500_000).expect("far-right rebuild");
+        vm.run_until_vblnk(500_000).expect("far-right render");
+
+        let dl_ov = vm.read_u16(addr_dl_ov);
+        assert_eq!(
+            dl_ov, 0,
+            "seed 0x{:04X} overflowed terrain draw list ({} overflows) while panning right!",
+            seed, dl_ov
+        );
+
+        // Verify far-right third of the viewport (world x = 328..440) actually rendered terrain pixels
+        // (soil=4,5,6 / rock=2,3 / grass=7,8) and is NOT missing!
+        let mut right_terrain_px = 0usize;
+        for y in 44..220 {
+            for x in 200..312 {
+                let p = vm.fg[y * 320 + x] & 0x0f;
+                if (2..=8).contains(&p) {
+                    right_terrain_px += 1;
+                }
+            }
+        }
+        assert!(
+            right_terrain_px >= 2500,
+            "seed 0x{:04X} far-right terrain looks missing (only {} terrain pixels in x=200..312)!",
+            seed,
+            right_terrain_px
+        );
+
+        if let Some(ref dir) = snap_dir {
+            if seed == 0x5330 || seed == 0xAAAA || seed == 0xFFFF {
+                write_ppm_as_png(&vm, Path::new(dir).join(format!("right_{:04X}.ppm", seed)));
+            }
+        }
+    }
+
+    eprintln!(
+        "[worms 10-seed sweep] 0 leaf overflows, 0 draw-list overflows, max_leaves_used={}/376 ({} crater reserve)",
+        max_leaves_used,
+        376 - max_leaves_used
+    );
+}
+
+#[test]
+fn worms_double_tap_backflip_and_360_animation() {
+    const BTN_START: u16 = 1 << 5;
+    const BTN_B: u16 = 1 << 7;
+
+    let worms_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("worms");
+    let worms_rom = worms_dir.join("worms.c16");
+    let worms_map = worms_dir.join("build").join("worms.map");
+    if !worms_rom.exists() || !worms_map.exists() {
+        return;
+    }
+    let rom = std::fs::read(&worms_rom).expect("read worms.c16");
+    let map_text = std::fs::read_to_string(&worms_map).expect("read worms.map");
+
+    let find_sec = |sec_suffix: &str| -> u16 {
+        for line in map_text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 && parts[0].starts_with("0x") && parts[3].ends_with(sec_suffix) {
+                return u16::from_str_radix(&parts[0][2..], 16).expect("parse hex addr");
+            }
+        }
+        panic!("section ending with '{}' not found in worms.map", sec_suffix);
+    };
+
+    let addr_seed = find_sec("._level_seed");
+    let addr_worms = find_sec(".S_worms");
+    let addr_worm_flip = find_sec(".S_worm_flip");
+    let addr_jump_tap = find_sec(".S_jump_tap_tmr");
+    let addr_cur_worm = find_sec(".S_cur_worm");
+
+    // Worm struct offsets (all 2-byte fields):
+    // 0:alive, 2:grave, 4:team, 6:facing, 8:hp, 10:x, 12:y, 14:vx, 16:vy, 18:grounded
+    let worm_base = |vm: &vm::Chip16Vm| -> u16 { addr_worms + vm.read_u16(addr_cur_worm) * 24 };
+
+    // --- 1. Single-tap B -> debounce waits 12 frames, then fires FORWARD jump ---
+    let mut vm = vm::Chip16Vm::from_c16(&rom).expect("load worms.c16");
+    vm.run_until_vblnk(4_000_000).expect("boot");
+    vm.write_u16(addr_seed, 0x5330);
+    vm.write_u16(0xFFF0, BTN_START);
+    vm.run_until_vblnk(5_000_000).expect("start match");
+    vm.write_u16(0xFFF0, 0);
+    vm.run_until_vblnk(200_000).expect("play frame");
+
+    let wb = worm_base(&vm);
+    let facing = vm.read_u16(wb + 6) as i16;
+    assert_eq!(vm.read_u16(wb + 18), 1, "active worm should start grounded");
+
+    // Tap B once (1 frame press, then release)
+    vm.write_u16(0xFFF0, BTN_B);
+    vm.run_until_vblnk(200_000).expect("tap B 1");
+    assert!(
+        vm.read_u16(addr_jump_tap) > 0,
+        "first tap of B should arm jump_tap_tmr debounce window"
+    );
+    assert_eq!(
+        vm.read_u16(wb + 18),
+        1,
+        "worm must still be grounded during double-tap debounce window"
+    );
+
+    // Release B and let 12-frame debounce window expire -> forward jump!
+    vm.write_u16(0xFFF0, 0);
+    for _ in 0..12 {
+        vm.run_until_vblnk(200_000).expect("debounce tick");
+    }
+    let fwd_vx = vm.read_u16(wb + 14) as i16;
+    let fwd_vy = vm.read_u16(wb + 16) as i16;
+    assert_eq!(vm.read_u16(wb + 18), 0, "single tap should launch worm after debounce");
+    assert_eq!(fwd_vx, facing * 24, "forward jump vx should be +facing * 24");
+    assert!(fwd_vy < -30, "forward jump should launch upward (got vy={})", fwd_vy);
+    assert_eq!(
+        vm.read_u16(addr_worm_flip + vm.read_u16(addr_cur_worm) * 2),
+        0,
+        "forward jump must not trigger backflip spin"
+    );
+
+    // --- 2. Double-tap B -> immediate BACKFLIP (high -Y, small -facing*X) + 360 deg spin ---
+    let mut vm2 = vm::Chip16Vm::from_c16(&rom).expect("load worms.c16");
+    vm2.run_until_vblnk(4_000_000).expect("boot 2");
+    vm2.write_u16(addr_seed, 0x5330);
+    vm2.write_u16(0xFFF0, BTN_START);
+    vm2.run_until_vblnk(5_000_000).expect("start match 2");
+    vm2.write_u16(0xFFF0, 0);
+    vm2.run_until_vblnk(200_000).expect("play frame 2");
+
+    let wb2 = worm_base(&vm2);
+    let cur2 = vm2.read_u16(addr_cur_worm);
+    let facing2 = vm2.read_u16(wb2 + 6) as i16;
+    let snap_dir = std::env::var("WORMS_BACKFLIP_SNAP_DIR").ok();
+    if let Some(ref dir) = snap_dir {
+        let _ = std::fs::create_dir_all(dir);
+        write_ppm_as_png(&vm2, Path::new(dir).join("flip_000.ppm"));
+    }
+
+    // Tap 1 -> release 3 frames -> Tap 2 (within 12-frame debounce window)
+    vm2.write_u16(0xFFF0, BTN_B);
+    vm2.run_until_vblnk(200_000).expect("bf tap 1");
+    vm2.write_u16(0xFFF0, 0);
+    for _ in 0..3 {
+        vm2.run_until_vblnk(200_000).expect("bf gap");
+    }
+    vm2.write_u16(0xFFF0, BTN_B);
+    vm2.run_until_vblnk(200_000).expect("bf tap 2");
+    vm2.write_u16(0xFFF0, 0);
+
+    let bf_vx = vm2.read_u16(wb2 + 14) as i16;
+    let bf_vy = vm2.read_u16(wb2 + 16) as i16;
+    let bf_flip = vm2.read_u16(addr_worm_flip + cur2 * 2);
+    assert_eq!(vm2.read_u16(wb2 + 18), 0, "double-tap B should immediately launch backflip");
+    assert_eq!(bf_vx, -facing2 * 9, "backflip vx should have small backward component (-facing*9)");
+    assert!(
+        bf_vy <= -54,
+        "backflip vy should be strongly upward (~-57 after 1 gravity tick, got {})",
+        bf_vy
+    );
+    assert!(
+        bf_vy.abs() > bf_vx.abs() * 5,
+        "backflip vector must be mostly vertical (vx={}, vy={})",
+        bf_vx,
+        bf_vy
+    );
+    assert!(bf_flip >= 28, "backflip should start 360-degree spin timer (got {})", bf_flip);
+
+    // Step through full backflip arc and verify 360-degree spin phases & clean landing reset
+    let mut saw_90 = false;
+    let mut saw_180 = false;
+    let mut saw_270 = false;
+    let mut landed = false;
+    for f in 1..=60u16 {
+        vm2.run_until_vblnk(200_000).expect("backflip arc frame");
+        let fl = vm2.read_u16(addr_worm_flip + cur2 * 2);
+        if fl > 24 && fl <= 32 {
+            if !saw_90 {
+                if let Some(ref dir) = snap_dir {
+                    write_ppm_as_png(&vm2, Path::new(dir).join("flip_090.ppm"));
+                }
+            }
+            saw_90 = true;
+        } else if fl > 16 && fl <= 24 {
+            if !saw_180 {
+                if let Some(ref dir) = snap_dir {
+                    write_ppm_as_png(&vm2, Path::new(dir).join("flip_180.ppm"));
+                }
+            }
+            saw_180 = true;
+        } else if fl > 8 && fl <= 16 {
+            if !saw_270 {
+                if let Some(ref dir) = snap_dir {
+                    write_ppm_as_png(&vm2, Path::new(dir).join("flip_270.ppm"));
+                }
+            }
+            saw_270 = true;
+        }
+        if vm2.read_u16(wb2 + 18) == 1 && f > 5 {
+            landed = true;
+            assert_eq!(
+                vm2.read_u16(addr_worm_flip + cur2 * 2),
+                0,
+                "worm_flip must reset to 0 on landing"
+            );
+            if let Some(ref dir) = snap_dir {
+                write_ppm_as_png(&vm2, Path::new(dir).join("flip_360.ppm"));
+            }
+            break;
+        }
+    }
+    assert!(saw_90 && saw_180 && saw_270, "backflip should animate all 360-deg phases (90={}, 180={}, 270={})", saw_90, saw_180, saw_270);
+    assert!(landed, "worm should land cleanly after backflip");
+}
+
+fn write_ppm_as_png(vm: &vm::Chip16Vm, path: std::path::PathBuf) {
+    let mut data = format!("P6\n320 240\n255\n").into_bytes();
+    data.reserve(320 * 240 * 3);
+    for y in 0..240 {
+        for x in 0..320 {
+            let idx = (vm.fg[y * 320 + x] & 0x0f) as usize;
+            let c = vm.palette[idx];
+            data.push(c[0]);
+            data.push(c[1]);
+            data.push(c[2]);
+        }
+    }
+    let _ = std::fs::write(path, data);
 }
