@@ -1,0 +1,15 @@
+[package]
+name = "cc16"
+version = "0.1.0"
+edition = "2021"
+description = "Optimizing C99 compiler targeting the Chip16 VM via as16"
+
+[lib]
+name = "cc16"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cc16"
+path = "src/main.rs"
+
+[dependencies]
