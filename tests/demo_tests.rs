@@ -1208,6 +1208,280 @@ fn worms_double_tap_backflip_and_360_animation() {
     assert!(landed, "worm should land cleanly after backflip");
 }
 
+#[test]
+fn worms_playtest_victory_shotgun_grave_and_sea_edges() {
+    const BTN_LEFT: u16 = 1 << 2;
+    const BTN_RIGHT: u16 = 1 << 3;
+    const BTN_SELECT: u16 = 1 << 4;
+    const BTN_START: u16 = 1 << 5;
+    const BTN_A: u16 = 1 << 6;
+    const TURN_ACTIVE: u16 = 0;
+    const WPN_SHOTGUN: u16 = 3;
+    const SCREEN_WIN: u16 = 2;
+
+    let worms_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("worms");
+    let worms_rom = worms_dir.join("worms.c16");
+    let worms_map = worms_dir.join("build").join("worms.map");
+    if !worms_rom.exists() || !worms_map.exists() {
+        return;
+    }
+    let rom = std::fs::read(&worms_rom).expect("read worms.c16");
+    let map_text = std::fs::read_to_string(&worms_map).expect("read worms.map");
+
+    let find_sec = |sec_suffix: &str| -> u16 {
+        for line in map_text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 && parts[0].starts_with("0x") && parts[3].ends_with(sec_suffix) {
+                return u16::from_str_radix(&parts[0][2..], 16).expect("parse hex addr");
+            }
+        }
+        panic!("section ending with '{}' not found in worms.map", sec_suffix);
+    };
+
+    let addr_seed = find_sec("._level_seed");
+    let addr_screen = find_sec("._screen_mode");
+    let addr_worms = find_sec(".S_worms");
+    let addr_cur_worm = find_sec(".S_cur_worm");
+    let addr_cur_wpn = find_sec(".S_cur_wpn");
+    let addr_aim_elev = find_sec(".S_aim_elev");
+    let addr_turn_state = find_sec(".S_turn_state");
+    let addr_shotgun_shots = find_sec(".S_shotgun_shots");
+    let addr_cam_x = find_sec(".S_cam_x");
+    let addr_dl_ov = find_sec("._qt_dl_overflows");
+    let snap_dir = std::env::var("WORMS_PLAYTEST_SNAP_DIR").ok();
+
+    // =========================================================================
+    // 1. Shotgun Shot 1 kill -> immediate tombstone BEFORE Shot 2 / turn end!
+    // =========================================================================
+    let mut vm = vm::Chip16Vm::from_c16(&rom).expect("load worms.c16");
+    vm.run_until_vblnk(4_000_000).expect("boot");
+    vm.write_u16(addr_seed, 0x5330);
+    vm.write_u16(0xFFF0, BTN_START);
+    vm.run_until_vblnk(5_000_000).expect("start match");
+    vm.write_u16(0xFFF0, 0);
+    vm.run_until_vblnk(200_000).expect("play frame");
+
+    // Select Shotgun (3 taps of SELECT)
+    for _ in 0..3 {
+        vm.write_u16(0xFFF0, BTN_SELECT);
+        vm.run_until_vblnk(200_000).unwrap();
+        vm.write_u16(0xFFF0, 0);
+        vm.run_until_vblnk(200_000).unwrap();
+    }
+    assert_eq!(vm.read_u16(addr_cur_wpn), WPN_SHOTGUN);
+
+    // Place Blue worm #3 (still leaves #4 and #5 alive) right in front of Red worm #0 with 10 HP
+    let w0 = addr_worms + vm.read_u16(addr_cur_worm) * 24;
+    let w3 = addr_worms + 3 * 24;
+    let w0_x = vm.read_u16(w0 + 10) as i16;
+    let w0_y = vm.read_u16(w0 + 12) as i16;
+    vm.write_u16(w0 + 6, 1); // face right
+    vm.write_u16(addr_aim_elev, 0); // aim flat horizontally
+    vm.write_u16(w3 + 10, (w0_x + 24 * 16) as u16);
+    vm.write_u16(w3 + 12, w0_y as u16);
+    vm.write_u16(w3 + 8, 10); // low HP -> dies on Shot 1!
+    vm.write_u16(w3 + 18, 1); // grounded
+
+    // Fire Shotgun Shot 1
+    vm.write_u16(0xFFF0, BTN_A);
+    vm.run_until_vblnk(500_000).expect("shotgun shot 1");
+    vm.write_u16(0xFFF0, 0);
+    // Let the tiny shotgun knockback hop settle (still on Red's turn with Shot 2 ready!)
+    for _ in 0..30 {
+        vm.run_until_vblnk(500_000).expect("settle after shot 1");
+    }
+    assert_eq!(
+        vm.read_u16(addr_shotgun_shots),
+        1,
+        "Should still be on Shotgun Shot 1 (waiting for Shot 2)"
+    );
+    assert_eq!(
+        vm.read_u16(addr_turn_state),
+        TURN_ACTIVE,
+        "Turn should still be active for Shot 2 since other Blue worms are alive"
+    );
+    assert_eq!(
+        vm.read_u16(w3 + 0),
+        0,
+        "Victim killed by Shotgun Shot 1 must have alive=0 immediately!"
+    );
+    assert_eq!(
+        vm.read_u16(w3 + 2),
+        1,
+        "Victim killed by Shotgun Shot 1 must become a tombstone (grave=1) immediately, before Shot 2!"
+    );
+
+    // =========================================================================
+    // 2. Victory Screen ZERO-FLICKER check (every single SCREEN_WIN frame < 16,666!)
+    // =========================================================================
+    // Kill remaining Blue worms #4 and #5, then fire Shot 2 to end turn -> SCREEN_WIN!
+    vm.write_u16(addr_worms + 4 * 24 + 8, 0);
+    vm.write_u16(addr_worms + 5 * 24 + 8, 0);
+    vm.write_u16(0xFFF0, BTN_A);
+    vm.run_until_vblnk(500_000).expect("shotgun shot 2");
+    vm.write_u16(0xFFF0, 0);
+
+    let mut reached_win = false;
+    for _ in 0..300 {
+        vm.run_until_vblnk(500_000).expect("advance to win");
+        if vm.read_u16(addr_screen) == SCREEN_WIN {
+            reached_win = true;
+            break;
+        }
+    }
+    assert!(reached_win, "Match should transition to SCREEN_WIN when Blue team is eliminated");
+
+    let mut max_win_cycles = 0usize;
+    for f in 0..20 {
+        let c = vm.run_until_vblnk(200_000).expect("victory screen frame");
+        max_win_cycles = max_win_cycles.max(c);
+        if f == 5 {
+            if let Some(ref dir) = snap_dir {
+                let _ = std::fs::create_dir_all(dir);
+                write_ppm_as_png(&vm, Path::new(dir).join("win_banner.ppm"));
+            }
+        }
+    }
+    assert!(
+        max_win_cycles < 16_666,
+        "Victory screen overlay exceeded 60Hz budget (would flicker!): {} cycles",
+        max_win_cycles
+    );
+
+    // =========================================================================
+    // 3. Falling off left & right edges into empty sea + camera pan over sea!
+    // =========================================================================
+    let mut vm2 = vm::Chip16Vm::from_c16(&rom).expect("load worms.c16");
+    vm2.run_until_vblnk(4_000_000).expect("boot 2");
+    vm2.write_u16(addr_seed, 0x5330);
+    vm2.write_u16(0xFFF0, BTN_START);
+    vm2.run_until_vblnk(5_000_000).expect("start match 2");
+    vm2.write_u16(0xFFF0, 0);
+    vm2.run_until_vblnk(200_000).expect("play frame 2");
+
+    // Check left-edge camera pan over open sea (cam_x < 0) and walking off left edge into sea
+    let w0_2 = addr_worms + vm2.read_u16(addr_cur_worm) * 24;
+    vm2.write_u16(w0_2 + 10, (12 * 16) as u16);
+    vm2.write_u16(w0_2 + 12, (120 * 16) as u16);
+    vm2.write_u16(w0_2 + 18, 0); // let it fall/land or walk off left edge
+    vm2.write_u16(w0_2 + 14, (-28i16) as u16); // launched left past x=0!
+
+    let mut saw_neg_x = false;
+    let mut saw_neg_cam = false;
+    let mut drowned_left = false;
+    for f in 0..80 {
+        vm2.write_u16(0xFFF0, BTN_LEFT);
+        vm2.run_until_vblnk(500_000).expect("left sea edge frame");
+        let wx = (vm2.read_u16(w0_2 + 10) as i16) >> 4;
+        let cx = vm2.read_u16(addr_cam_x) as i16;
+        if wx < 0 {
+            saw_neg_x = true;
+        }
+        if cx < 0 {
+            saw_neg_cam = true;
+        }
+        if f == 12 {
+            if let Some(ref dir) = snap_dir {
+                let _ = std::fs::create_dir_all(dir);
+                write_ppm_as_png(&vm2, Path::new(dir).join("left_sea_edge.ppm"));
+            }
+        }
+        if vm2.read_u16(w0_2 + 0) == 0 {
+            drowned_left = true;
+            break;
+        }
+    }
+    assert!(saw_neg_x, "Worm must be able to travel past left edge x < 0 (no invisible wall!)");
+    assert!(saw_neg_cam, "Camera should pan over left open sea (cam_x < 0) to follow edge worm");
+    assert!(drowned_left, "Worm falling past left edge must drown in the empty sea!");
+    assert_eq!(vm2.read_u16(addr_dl_ov), 0, "0 draw-list overflows over left open sea");
+
+    // Check right-edge fall past x >= 448 + camera pan over right open sea (cam_x > 128)
+    let w1_2 = addr_worms + 1 * 24;
+    vm2.write_u16(w1_2 + 10, (438 * 16) as u16);
+    vm2.write_u16(w1_2 + 12, (120 * 16) as u16);
+    vm2.write_u16(w1_2 + 14, (32i16) as u16); // launched right past x=448!
+    vm2.write_u16(w1_2 + 16, (-16i16) as u16);
+    vm2.write_u16(w1_2 + 18, 0);
+
+    // Also pan camera right over open sea via START + RIGHT
+    let mut saw_past_right = false;
+    let mut saw_right_sea_cam = false;
+    let mut drowned_right = false;
+    for f in 0..90 {
+        vm2.write_u16(0xFFF0, BTN_START | BTN_RIGHT);
+        vm2.run_until_vblnk(500_000).expect("right sea edge frame");
+        let wx = (vm2.read_u16(w1_2 + 10) as i16) >> 4;
+        let cx = vm2.read_u16(addr_cam_x) as i16;
+        if wx >= 448 {
+            saw_past_right = true;
+        }
+        if cx > 128 {
+            saw_right_sea_cam = true;
+        }
+        if f == 45 {
+            if let Some(ref dir) = snap_dir {
+                let _ = std::fs::create_dir_all(dir);
+                write_ppm_as_png(&vm2, Path::new(dir).join("right_sea_edge.ppm"));
+            }
+        }
+        if vm2.read_u16(w1_2 + 0) == 0 {
+            drowned_right = true;
+        }
+    }
+    assert!(saw_past_right, "Worm must be able to travel past right edge x >= 448!");
+    assert!(saw_right_sea_cam, "Camera should be able to pan past x=128 over right open sea!");
+    assert!(drowned_right, "Worm falling past right edge must drown in the empty sea!");
+    assert_eq!(vm2.read_u16(addr_dl_ov), 0, "0 draw-list overflows over right open sea");
+
+    // =========================================================================
+    // 4. CPU cliff-safety: CPU retreating toward right cliff must NOT walk into water!
+    // =========================================================================
+    let addr_cur_team = find_sec(".S_cur_team");
+    let addr_cpu_walk_dir = find_sec(".S_cpu_walk_dir");
+    let addr_turn_timer = find_sec(".S_turn_timer");
+    let mut vm3 = vm::Chip16Vm::from_c16(&rom).expect("load worms.c16");
+    vm3.run_until_vblnk(4_000_000).expect("boot 3");
+    vm3.write_u16(addr_seed, 0x5330);
+    vm3.write_u16(0xFFF0, BTN_START);
+    vm3.run_until_vblnk(5_000_000).expect("start match 3");
+    vm3.write_u16(0xFFF0, 0);
+    vm3.run_until_vblnk(200_000).expect("play frame 3");
+
+    // Put CPU worm #5 (already spawned near the right cliff on seed 0x5330!) in TURN_RETREAT
+    // walking RIGHT (+1) toward the cliff edge for 60 frames -> MUST stay alive on land!
+    let w5 = addr_worms + 5 * 24;
+    vm3.write_u16(addr_cur_team, 1);
+    vm3.write_u16(addr_cur_worm, 5);
+    vm3.write_u16(addr_turn_state, 4); // TURN_RETREAT
+    vm3.write_u16(addr_turn_timer, 90);
+    vm3.write_u16(addr_cpu_walk_dir, 1); // walk right toward the sea cliff!
+    for _ in 0..60 {
+        vm3.run_until_vblnk(500_000).expect("cpu retreat frame");
+    }
+    let cpu_x = (vm3.read_u16(w5 + 10) as i16) >> 4;
+    assert_eq!(
+        vm3.read_u16(w5 + 0),
+        1,
+        "CPU worm walked off the edge into the water during retreat (final x={})!",
+        cpu_x
+    );
+    assert!(
+        cpu_x >= 16 && cpu_x <= 432,
+        "CPU worm should stay safely inland from sea cliffs (got x={})",
+        cpu_x
+    );
+
+    eprintln!(
+        "[worms playtest fixes] win_max={} cyc (<16666!), shotgun1_grave=ok, sea_edges(left/right)+cam_pan=ok, cpu_cliff_safe=ok(x={})",
+        max_win_cycles,
+        cpu_x
+    );
+}
+
 fn write_ppm_as_png(vm: &vm::Chip16Vm, path: std::path::PathBuf) {
     let mut data = format!("P6\n320 240\n255\n").into_bytes();
     data.reserve(320 * 240 * 3);
@@ -1221,4 +1495,70 @@ fn write_ppm_as_png(vm: &vm::Chip16Vm, path: std::path::PathBuf) {
         }
     }
     let _ = std::fs::write(path, data);
+}
+
+#[test]
+fn demo_raytrace_renders_cornell_box() {
+    let rom = compile_example("demo_raytrace.c", OptLevel::O2);
+    let mut vm = vm::Chip16Vm::from_c16(&rom).expect("load demo_raytrace.c16");
+
+    let dump_dir = std::env::var("CC16_DUMP_DEMO_DIR").ok().map(PathBuf::from);
+    let target_rows = if dump_dir.is_some() { 240 } else { 2 };
+
+    let mut total_cycles: u64 = 0;
+    let mut sp0 = 0u16;
+    let mut rf0 = 0u16;
+
+    for row in 0..target_rows {
+        let cycles = vm
+            .run_until_vblnk(250_000_000)
+            .unwrap_or_else(|e| panic!("demo_raytrace row {} failed: {}", row, e));
+        total_cycles += cycles as u64;
+        if row == 0 {
+            sp0 = vm.sp;
+            rf0 = vm.r[15];
+        } else {
+            assert_eq!(vm.sp, sp0, "SP drifted at row {}", row);
+            assert_eq!(vm.r[15], rf0, "RF drifted at row {}", row);
+        }
+        if dump_dir.is_some() && (row % 40 == 39 || row == 239) {
+            eprintln!("[demo_raytrace] rendered row {}/240 (total={}M cycles)", row + 1, total_cycles / 1_000_000);
+        }
+    }
+
+    eprintln!(
+        "[demo_raytrace -O2] rom={} B, {} rows in {}M cycles (avg {}k/row)",
+        rom.len(),
+        target_rows,
+        total_cycles / 1_000_000,
+        (total_cycles / target_rows as u64) / 1000
+    );
+
+    // Verify grayscale palette loaded properly (monotonic linear gray 0x00..0xFF)
+    assert_eq!(vm.palette[0], [0x00, 0x00, 0x00]);
+    assert_eq!(vm.palette[15], [0xFF, 0xFF, 0xFF]);
+    for i in 1..16 {
+        assert_eq!(vm.palette[i][0], vm.palette[i][1]);
+        assert_eq!(vm.palette[i][1], vm.palette[i][2]);
+        assert!(vm.palette[i][0] > vm.palette[i - 1][0]);
+    }
+
+    // Verify rendered rows contain multiple distinct grayscale shades
+    let mut used = [false; 16];
+    for y in 0..target_rows {
+        for x in 0..320 {
+            used[(vm.fg[y * 320 + x] & 0x0f) as usize] = true;
+        }
+    }
+    let distinct = used.iter().filter(|&&b| b).count();
+    assert!(
+        distinct >= 4,
+        "expected >= 4 distinct grayscale levels across rendered rows, got {}",
+        distinct
+    );
+
+    if let Some(dir) = &dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+        dump_ppm(&vm, &dir.join("raytrace_full.ppm"));
+    }
 }
