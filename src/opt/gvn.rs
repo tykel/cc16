@@ -11,11 +11,11 @@ enum GvnKey {
     StackAddr(AllocaId),
     BinOp(IrBinOp, IrType, ValueId, ValueId),
     UnaryOp(IrUnaryOp, IrType, ValueId),
-    ICmp(ICmpPred, ValueId, ValueId),
+    ICmp(IrType, ICmpPred, ValueId, ValueId),
     ZExt(IrType, ValueId),
     SExt(IrType, ValueId),
     Trunc(IrType, ValueId),
-    BoolNorm(ValueId),
+    BoolNorm(IrType, ValueId),
 }
 
 /// Dominator-tree scoped Global Value Numbering (GVN) with local type-matching
@@ -35,9 +35,10 @@ pub fn run_gvn(func: &mut IrFunc) -> bool {
 }
 
 fn resolve(mut v: ValueId, repl: &HashMap<ValueId, ValueId>) -> ValueId {
+    let limit = repl.len();
     let mut steps = 0;
     while let Some(&next) = repl.get(&v) {
-        if next == v || steps > 64 {
+        if next == v || steps >= limit {
             break;
         }
         v = next;
@@ -83,7 +84,7 @@ fn gvn_dfs(
             } => {
                 // Any store may alias arbitrary pointers -> clear map, then record exact store if non-volatile
                 mem_vals.clear();
-                if !volatile {
+                if !volatile && func.val_ty(*val) == *ty {
                     mem_vals.insert((*ptr, *ty), *val);
                 }
                 keep.push(inst);
@@ -159,12 +160,12 @@ fn make_gvn_key(inst: &IrInst) -> Option<GvnKey> {
             } else {
                 (*pred, *lhs, *rhs)
             };
-            GvnKey::ICmp(p, a, b)
+            GvnKey::ICmp(inst.ty, p, a, b)
         }
         InstKind::ZExt { val } => GvnKey::ZExt(inst.ty, *val),
         InstKind::SExt { val } => GvnKey::SExt(inst.ty, *val),
         InstKind::Trunc { val } => GvnKey::Trunc(inst.ty, *val),
-        InstKind::BoolNorm { val } => GvnKey::BoolNorm(*val),
+        InstKind::BoolNorm { val } => GvnKey::BoolNorm(inst.ty, *val),
         _ => return None,
     })
 }

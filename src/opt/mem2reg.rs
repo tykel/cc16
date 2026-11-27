@@ -19,10 +19,11 @@ pub fn run_mem2reg(func: &mut IrFunc) -> bool {
         }
     }
 
+    let used_allocas: HashSet<AllocaId> = addr_of_val.values().copied().collect();
     let mut promotable: HashSet<AllocaId> = func
         .allocas
         .iter()
-        .filter(|a| a.scalar_ty.is_some())
+        .filter(|a| a.scalar_ty.is_some() && used_allocas.contains(&a.id))
         .map(|a| a.id)
         .collect();
 
@@ -61,7 +62,10 @@ pub fn run_mem2reg(func: &mut IrFunc) -> bool {
                         promotable.remove(&aid);
                     }
                     if let Some(&aid) = addr_of_val.get(ptr) {
-                        if *volatile || scalar_ty_of.get(&aid) != Some(ty) {
+                        if *volatile
+                            || scalar_ty_of.get(&aid) != Some(ty)
+                            || func.val_ty(*val).is_8bit() != ty.is_8bit()
+                        {
                             promotable.remove(&aid);
                         }
                     }
@@ -108,10 +112,12 @@ pub fn run_mem2reg(func: &mut IrFunc) -> bool {
 
     for aid in &sorted_allocas {
         let ty = scalar_ty_of[aid];
-        let mut work: VecDeque<BlockId> = def_blocks
+        let mut defs: Vec<BlockId> = def_blocks
             .get(aid)
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default();
+        defs.sort();
+        let mut work: VecDeque<BlockId> = defs.into_iter().collect();
         let mut in_work: HashSet<BlockId> = work.iter().copied().collect();
         let mut has_phi: HashSet<BlockId> = HashSet::new();
 
@@ -312,9 +318,10 @@ fn current_val(
 }
 
 fn resolve_in_map(mut v: ValueId, repl: &HashMap<ValueId, ValueId>) -> ValueId {
+    let limit = repl.len();
     let mut steps = 0;
     while let Some(&n) = repl.get(&v) {
-        if n == v || steps > 64 {
+        if n == v || steps >= limit {
             break;
         }
         v = n;

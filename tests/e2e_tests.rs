@@ -473,6 +473,53 @@ int main(void) {
 }
 
 #[test]
+fn e2e_sccp_constant_branch_and_nested_licm() {
+    let src = r#"
+static int pick_a(int a, int b) {
+    int k = 1;
+    int x = b;
+    if (k) {
+        x = a;
+    }
+    return x;
+}
+
+static int pick_switch(int a, int b) {
+    int k = 2;
+    int x = b;
+    switch (k) {
+        case 1: x = 999; break;
+        case 2: x = a; break;
+        default: break;
+    }
+    return x;
+}
+
+static int nested_licm(int n, int m, int c) {
+    int sum = 0;
+    for (int i = 0; i < n; i++) {
+        int t = 0;
+        for (int j = 0; j < m; j++) {
+            t = i * c;
+            sum += t;
+        }
+        sum += t + 5;
+    }
+    return sum;
+}
+
+int main(void) {
+    int r1 = pick_a(11, 99);
+    int r2 = pick_switch(22, 88);
+    /* i=0: 0*3*3 + (0+5)=5; i=1: 3*3 + (3+5)=17; i=2: 6*3 + (6+5)=29 -> sum=51 */
+    int r3 = nested_licm(3, 3, 3);
+    return r1 + r2 + r3; /* 11 + 22 + 51 = 84 */
+}
+"#;
+    assert_return_all_opts(src, 84);
+}
+
+#[test]
 fn e2e_examples_compile_and_link_all_opt_levels() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for ex in ["hello_sprite.c", "pong.c"] {

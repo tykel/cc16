@@ -9,11 +9,6 @@ use crate::ir::*;
 ///   divisor, never speculative conditional loads, never aliasing loads or side-effecting ops).
 pub fn run_licm(func: &mut IrFunc) -> bool {
     let mut any_changed = false;
-    let dom = DomInfo::compute(func);
-    let loops = dom.find_natural_loops();
-    if loops.is_empty() {
-        return false;
-    }
 
     // Collect known nonzero constants for safe div/rem hoisting checks
     let mut consts: HashMap<ValueId, u16> = HashMap::new();
@@ -25,12 +20,19 @@ pub fn run_licm(func: &mut IrFunc) -> bool {
         }
     }
 
-    for lp in loops {
-        if lp.header == BlockId(0) {
-            continue;
-        }
-        // Recompute dom each loop since preheader insertion adds blocks
+    // Recompute DomInfo and natural loops before each loop so outer loops always
+    // see newly inserted inner-loop preheaders inside their `lp.body`!
+    let mut visited_headers: HashSet<BlockId> = HashSet::new();
+    loop {
         let cur_dom = DomInfo::compute(func);
+        let loops = cur_dom.find_natural_loops();
+        let Some(lp) = loops
+            .into_iter()
+            .find(|l| l.header != BlockId(0) && !visited_headers.contains(&l.header))
+        else {
+            break;
+        };
+        visited_headers.insert(lp.header);
         // Check if loop has any memory writes
         let loop_writes_mem = lp.body.iter().any(|&b| {
             func.block(b)

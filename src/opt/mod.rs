@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::cli::OptLevel;
 use crate::frontend::sema::{GlobalInit, InitChunk, Linkage};
+#[cfg(debug_assertions)]
 use crate::ir::verify::verify_module;
 use crate::ir::{CallTarget, InstKind, IrModule};
 
@@ -29,7 +30,7 @@ fn prune_dead_internal_funcs(module: &mut IrModule) {
     let mut worklist: Vec<usize> = Vec::new();
 
     for (i, f) in module.funcs.iter().enumerate() {
-        if f.linkage != Linkage::Internal {
+        if f.linkage != Linkage::Internal || f.name == "_main" {
             if reachable.insert(i) {
                 worklist.push(i);
             }
@@ -59,6 +60,20 @@ fn prune_dead_internal_funcs(module: &mut IrModule) {
                     }
                     | InstKind::GlobalAddr(sym) => {
                         if let Some(&idx) = name_to_idx.get(sym) {
+                            if reachable.insert(idx) {
+                                worklist.push(idx);
+                            }
+                        }
+                    }
+                    InstKind::MemCpy { size, .. } if *size > 8 => {
+                        if let Some(&idx) = name_to_idx.get("_memcpy") {
+                            if reachable.insert(idx) {
+                                worklist.push(idx);
+                            }
+                        }
+                    }
+                    InstKind::MemSet { size, .. } if *size > 8 => {
+                        if let Some(&idx) = name_to_idx.get("_memset") {
                             if reachable.insert(idx) {
                                 worklist.push(idx);
                             }

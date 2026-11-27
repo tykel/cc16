@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ir::*;
-use crate::opt::cfg::replace_values;
+use crate::opt::cfg::{prune_unreachable, replace_values};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lattice {
@@ -126,6 +126,8 @@ pub fn run_sccp(func: &mut IrFunc) -> bool {
     }
 
     // 2. Apply SCCP results: fold constant instructions, constant phis, constant branches/switches
+    let mut dropped_edges: Vec<(BlockId, BlockId)> = Vec::new();
+    let mut folded_term = false;
     for bb in &mut func.blocks {
         if !exec_blocks.contains(&bb.id) {
             continue;
@@ -161,35 +163,51 @@ pub fn run_sccp(func: &mut IrFunc) -> bool {
             }
         }
 
-        match &bb.term {
+        let new_target = match &bb.term {
             Terminator::CondBr {
                 cond,
                 then_bb,
                 else_bb,
-            } => {
-                if let Some(&Lattice::Const(c)) = lat.get(cond) {
-                    let target = if c != 0 { *then_bb } else { *else_bb };
-                    bb.term = Terminator::Br(target);
-                    changed = true;
-                }
-            }
+            } => match lat.get(cond) {
+                Some(&Lattice::Const(c)) => Some(if c != 0 { *then_bb } else { *else_bb }),
+                _ => None,
+            },
             Terminator::Switch {
                 val,
                 default_bb,
                 cases,
-            } => {
-                if let Some(&Lattice::Const(c)) = lat.get(val) {
-                    let target = cases
+            } => match lat.get(val) {
+                Some(&Lattice::Const(c)) => Some(
+                    cases
                         .iter()
                         .find(|&&(k, _)| k == c)
                         .map(|&(_, b)| b)
-                        .unwrap_or(*default_bb);
-                    bb.term = Terminator::Br(target);
-                    changed = true;
+                        .unwrap_or(*default_bb),
+                ),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(target) = new_target {
+            let orig_succs = bb.term.successors();
+            bb.term = Terminator::Br(target);
+            for s in orig_succs {
+                if s != target {
+                    dropped_edges.push((bb.id, s));
                 }
             }
-            _ => {}
+            folded_term = true;
+            changed = true;
         }
+    }
+
+    for (pred, succ) in dropped_edges {
+        for phi in &mut func.block_mut(succ).phis {
+            phi.incoming.retain(|&(p, _)| p != pred);
+        }
+    }
+    if folded_term {
+        prune_unreachable(func);
     }
 
     // 3. Algebraic & Chip16 power-of-2 strength reductions
@@ -277,7 +295,7 @@ fn enqueue_term(
 fn eval_inst(inst: &IrInst, lat: &HashMap<ValueId, Lattice>, func: &IrFunc) -> Lattice {
     match &inst.kind {
         InstKind::Const(c) => Lattice::Const(*c),
-        InstKind::Undef => Lattice::Top,
+        InstKind::Undef => Lattice::Bottom,
         InstKind::UnaryOp { op, val } => match get_lat(lat, *val) {
             Lattice::Top => Lattice::Top,
             Lattice::Bottom => Lattice::Bottom,

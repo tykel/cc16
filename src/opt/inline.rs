@@ -67,7 +67,7 @@ fn is_inline_candidate(
     call_counts: &HashMap<String, usize>,
     call_edges: &HashMap<String, HashSet<String>>,
 ) -> bool {
-    if f.is_variadic || f.name == "_main" {
+    if f.is_variadic || f.name == "_main" || f.blocks.is_empty() || !f.blocks[0].phis.is_empty() {
         return false;
     }
     if can_reach(&f.name, &f.name, call_edges) {
@@ -128,20 +128,66 @@ fn find_inline_site(
         for (ii, inst) in bb.insts.iter().enumerate() {
             if let InstKind::Call {
                 callee: CallTarget::Direct(target),
+                args,
                 variadic: false,
+                sret,
                 ..
             } = &inst.kind
             {
-                if target != &caller.name
-                    && callees.contains_key(target)
-                    && !can_reach(target, &caller.name, edges)
-                {
-                    return Some((bb.id, ii, target.clone()));
+                if target != &caller.name && !can_reach(target, &caller.name, edges) {
+                    if let Some(callee) = callees.get(target) {
+                        if is_call_compatible(caller, inst.dst, args, *sret, callee) {
+                            return Some((bb.id, ii, target.clone()));
+                        }
+                    }
                 }
             }
         }
     }
     None
+}
+
+fn is_call_compatible(
+    caller: &IrFunc,
+    call_dst: Option<ValueId>,
+    args: &[CallArg],
+    sret: Option<(ValueId, u16)>,
+    callee: &IrFunc,
+) -> bool {
+    if callee.sret_param.is_some() != sret.is_some() {
+        return false;
+    }
+    if let Some((_, sz)) = sret {
+        if callee.sret_size != Some(sz) {
+            return false;
+        }
+    }
+    if let Some(cd) = call_dst {
+        if callee.ret_ty == IrType::Void
+            || caller.val_ty(cd).is_8bit() != callee.ret_ty.is_8bit()
+        {
+            return false;
+        }
+    }
+    if args.len() != callee.params.len() {
+        return false;
+    }
+    for (arg, p) in args.iter().zip(&callee.params) {
+        match (arg, p.byval_size) {
+            (CallArg::ByVal { size, .. }, Some(psz)) => {
+                if *size != psz {
+                    return false;
+                }
+            }
+            (CallArg::Scalar(v), None) => {
+                if caller.val_ty(*v).is_8bit() != p.ty.is_8bit() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn inline_call_site(caller: &mut IrFunc, call_bb: BlockId, call_idx: usize, callee: &IrFunc) {
@@ -324,6 +370,17 @@ fn inline_call_site(caller: &mut IrFunc, call_bb: BlockId, call_idx: usize, call
                     dst: call_dst,
                     ty,
                     incoming: std::mem::take(&mut ret_vals),
+                },
+            );
+        } else {
+            // Callee never returns (e.g. infinite loop); keep `call_dst` defined in unreachable `cont_bb`
+            let ty = caller.val_ty(call_dst);
+            caller.block_mut(cont_bb).insts.insert(
+                0,
+                IrInst {
+                    dst: Some(call_dst),
+                    ty,
+                    kind: InstKind::Undef,
                 },
             );
         }

@@ -213,3 +213,385 @@ int test_all(int k, ...) {
         let _ = compile_ir(src, lvl);
     }
 }
+
+#[test]
+fn sccp_constant_branch_cleans_reachable_pred_phi_edge() {
+    // Regression: when SCCP folds `if (k)` in a reachable block to an unconditional
+    // branch, the dropped edge must be stripped from the merge block's Phi so the
+    // dead branch value (`b`) cannot overwrite the live value (`a`).
+    let src = r#"
+int pick_a(int a, int b) {
+    int k = 1;
+    int x = b;
+    if (k) {
+        x = a;
+    }
+    return x;
+}
+"#;
+    for lvl in [OptLevel::O1, OptLevel::O2] {
+        let m = compile_ir(src, lvl);
+        let f = m.funcs.iter().find(|f| f.name == "_pick_a").unwrap();
+        let param_a = f.params[0].val;
+        assert_eq!(f.blocks.len(), 1, "should fold to single block:\n{}", format_module(&m));
+        assert!(
+            matches!(f.blocks[0].term, cc16::ir::Terminator::Ret(Some(v)) if v == param_a),
+            "must return param `a` (%v{}), not `b`:\n{}",
+            param_a.0,
+            format_module(&m)
+        );
+    }
+}
+
+#[test]
+fn licm_nested_loop_includes_inner_preheader_in_outer_body() {
+    // Regression: when LICM inserts a preheader for an inner loop, outer loops must
+    // see that preheader inside their body so outer-loop-variant values hoisted into
+    // the inner preheader are NOT mistakenly treated as outer-loop-invariant!
+    let src = r#"
+int nested(int n, int m, int c) {
+    int sum = 0;
+    for (int i = 0; i < n; i++) {
+        int t = 0;
+        for (int j = 0; j < m; j++) {
+            t = i * c;
+            sum += t;
+        }
+        sum += t + 5;
+    }
+    return sum;
+}
+"#;
+    for lvl in [OptLevel::O1, OptLevel::O2] {
+        let _ = compile_ir(src, lvl);
+    }
+}
+
+#[test]
+fn fold_trivial_phis_preserves_mutual_phi_cycle() {
+    use cc16::frontend::sema::Linkage;
+    use cc16::ir::{BasicBlock, IrFunc, IrParam, IrType, PhiNode, Terminator};
+    use cc16::opt::cfg::fold_trivial_phis;
+
+    // Construct a 2-block loop with a mutual phi cycle (`v1 <-> v2`) feeding `b3`.
+    let mut f = IrFunc {
+        name: "_cyc".to_string(),
+        ret_ty: IrType::I16,
+        sret_size: None,
+        sret_param: None,
+        params: Vec::new(),
+        is_variadic: false,
+        linkage: Linkage::External,
+        is_inline: false,
+        allocas: Vec::new(),
+        blocks: Vec::new(),
+        value_types: Vec::new(),
+    };
+    let c = f.new_value(IrType::I16);
+    f.params.push(IrParam {
+        val: c,
+        ty: IrType::I16,
+        byval_size: None,
+    });
+    let b0 = f.new_block();
+    let b1 = f.new_block();
+    let b2 = f.new_block();
+    let b3 = f.new_block();
+    let v1 = f.new_value(IrType::I16);
+    let v2 = f.new_value(IrType::I16);
+    let v_out = f.new_value(IrType::I16);
+
+    f.blocks = vec![
+        BasicBlock {
+            id: b0,
+            phis: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::CondBr {
+                cond: c,
+                then_bb: b1,
+                else_bb: b3,
+            },
+        },
+        BasicBlock {
+            id: b1,
+            phis: vec![PhiNode {
+                dst: v1,
+                ty: IrType::I16,
+                incoming: vec![(b0, v1), (b2, v2)],
+            }],
+            insts: Vec::new(),
+            term: Terminator::Br(b2),
+        },
+        BasicBlock {
+            id: b2,
+            phis: vec![PhiNode {
+                dst: v2,
+                ty: IrType::I16,
+                incoming: vec![(b1, v1)],
+            }],
+            insts: Vec::new(),
+            term: Terminator::CondBr {
+                cond: c,
+                then_bb: b1,
+                else_bb: b3,
+            },
+        },
+        BasicBlock {
+            id: b3,
+            phis: vec![PhiNode {
+                dst: v_out,
+                ty: IrType::I16,
+                incoming: vec![(b0, c), (b2, v2)],
+            }],
+            insts: Vec::new(),
+            term: Terminator::Ret(Some(v_out)),
+        },
+    ];
+
+    fold_trivial_phis(&mut f);
+    // At least one of the cycle phis must survive so `b3`'s phi never references a deleted value!
+    let surviving_defs: std::collections::HashSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.phis.iter().map(|p| p.dst))
+        .collect();
+    for &(_, val) in &f.block(b3).phis[0].incoming {
+        assert!(
+            val == c || surviving_defs.contains(&val),
+            "fold_trivial_phis deleted an entire phi cycle and left dangling %v{}",
+            val.0
+        );
+    }
+}
+
+#[test]
+fn replace_values_handles_chains_longer_than_64() {
+    use cc16::frontend::sema::Linkage;
+    use cc16::ir::{IrFunc, IrInst, IrParam, IrType, Terminator};
+    use cc16::opt::cfg::replace_values;
+    use std::collections::HashMap;
+
+    let mut f = IrFunc {
+        name: "_chain".to_string(),
+        ret_ty: IrType::I16,
+        sret_size: None,
+        sret_param: None,
+        params: Vec::new(),
+        is_variadic: false,
+        linkage: Linkage::External,
+        is_inline: false,
+        allocas: Vec::new(),
+        blocks: Vec::new(),
+        value_types: Vec::new(),
+    };
+    let root = f.new_value(IrType::I16);
+    f.params.push(IrParam {
+        val: root,
+        ty: IrType::I16,
+        byval_size: None,
+    });
+    let b0 = f.new_block();
+    let mut repl = HashMap::new();
+    let mut prev = root;
+    for _ in 0..100 {
+        let cur = f.new_value(IrType::I16);
+        repl.insert(cur, prev);
+        prev = cur;
+    }
+    f.block_mut(b0).insts.push(IrInst {
+        dst: None,
+        ty: IrType::Void,
+        kind: InstKind::UnaryOp {
+            op: cc16::ir::IrUnaryOp::Neg,
+            val: prev,
+        },
+    });
+    f.block_mut(b0).term = Terminator::Ret(Some(prev));
+
+    replace_values(&mut f, &repl);
+    assert!(
+        matches!(f.block(b0).term, Terminator::Ret(Some(v)) if v == root),
+        "100-hop replacement chain must resolve all the way to root"
+    );
+}
+
+#[test]
+fn gvn_does_not_forward_16bit_store_through_8bit_type() {
+    use cc16::frontend::sema::Linkage;
+    use cc16::ir::verify::verify_func;
+    use cc16::ir::{IrFunc, IrInst, IrParam, IrType, Terminator};
+    use cc16::opt::gvn::run_gvn;
+
+    let mut f = IrFunc {
+        name: "_gvn_trunc".to_string(),
+        ret_ty: IrType::U8,
+        sret_size: None,
+        sret_param: None,
+        params: Vec::new(),
+        is_variadic: false,
+        linkage: Linkage::External,
+        is_inline: false,
+        allocas: Vec::new(),
+        blocks: Vec::new(),
+        value_types: Vec::new(),
+    };
+    let ptr = f.new_value(IrType::Ptr);
+    let wide = f.new_value(IrType::I16);
+    f.params.push(IrParam {
+        val: ptr,
+        ty: IrType::Ptr,
+        byval_size: None,
+    });
+    f.params.push(IrParam {
+        val: wide,
+        ty: IrType::I16,
+        byval_size: None,
+    });
+    let b0 = f.new_block();
+    let loaded = f.new_value(IrType::U8);
+    f.block_mut(b0).insts.push(IrInst {
+        dst: None,
+        ty: IrType::Void,
+        kind: InstKind::Store {
+            ptr,
+            val: wide,
+            ty: IrType::U8,
+            volatile: false,
+        },
+    });
+    f.block_mut(b0).insts.push(IrInst {
+        dst: Some(loaded),
+        ty: IrType::U8,
+        kind: InstKind::Load {
+            ptr,
+            ty: IrType::U8,
+            volatile: false,
+        },
+    });
+    f.block_mut(b0).term = Terminator::Ret(Some(loaded));
+
+    verify_func(&f).unwrap();
+    run_gvn(&mut f);
+    verify_func(&f).unwrap();
+    // Load must NOT be replaced by `wide` (I16), which would skip 8-bit truncation!
+    assert!(
+        matches!(f.block(b0).term, Terminator::Ret(Some(v)) if v == loaded),
+        "GVN must not forward I16 store value to U8 load"
+    );
+}
+
+#[test]
+fn inline_non_returning_callee_verifies() {
+    let src = r#"
+static int spin_forever(void) {
+    while (1) {}
+}
+int f(int c) {
+    int x = 42;
+    if (c) {
+        x = spin_forever();
+    }
+    return x;
+}
+"#;
+    for lvl in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+        let _ = compile_ir(src, lvl);
+    }
+}
+
+#[test]
+fn sccp_undef_branch_does_not_drop_reachable_edge() {
+    use cc16::frontend::sema::Linkage;
+    use cc16::ir::verify::verify_func;
+    use cc16::ir::{IrFunc, IrInst, IrParam, IrType, PhiNode, Terminator};
+    use cc16::opt::sccp::run_sccp;
+
+    // bb0: %u = undef; condbr %c, bb_c, bb_u
+    // bb_c: %k5 = const 5; br bb_merge
+    // bb_u: condbr %u, bb_t, bb_f
+    // bb_t: %k10 = const 10; br bb_merge
+    // bb_f: %k20 = const 20; br bb_merge
+    // bb_merge: %r = phi [bb_c: %k5], [bb_t: %k10], [bb_f: %k20]; ret %r
+    // Because %u is Undef (runtime 0 -> bb_f), bb_merge must NOT fold %r to 5!
+    let mut f = IrFunc {
+        name: "_undef_br".to_string(),
+        ret_ty: IrType::I16,
+        sret_size: None,
+        sret_param: None,
+        params: Vec::new(),
+        is_variadic: false,
+        linkage: Linkage::External,
+        is_inline: false,
+        allocas: Vec::new(),
+        blocks: Vec::new(),
+        value_types: Vec::new(),
+    };
+    let c = f.new_value(IrType::I16);
+    f.params.push(IrParam {
+        val: c,
+        ty: IrType::I16,
+        byval_size: None,
+    });
+    let b0 = f.new_block();
+    let bc = f.new_block();
+    let bu = f.new_block();
+    let bt = f.new_block();
+    let bf = f.new_block();
+    let bm = f.new_block();
+
+    let u = f.new_value(IrType::I16);
+    let k5 = f.new_value(IrType::I16);
+    let k10 = f.new_value(IrType::I16);
+    let k20 = f.new_value(IrType::I16);
+    let r = f.new_value(IrType::I16);
+
+    f.block_mut(b0).insts.push(IrInst {
+        dst: Some(u),
+        ty: IrType::I16,
+        kind: InstKind::Undef,
+    });
+    f.block_mut(b0).term = Terminator::CondBr {
+        cond: c,
+        then_bb: bc,
+        else_bb: bu,
+    };
+    f.block_mut(bc).insts.push(IrInst {
+        dst: Some(k5),
+        ty: IrType::I16,
+        kind: InstKind::Const(5),
+    });
+    f.block_mut(bc).term = Terminator::Br(bm);
+    f.block_mut(bu).term = Terminator::CondBr {
+        cond: u,
+        then_bb: bt,
+        else_bb: bf,
+    };
+    f.block_mut(bt).insts.push(IrInst {
+        dst: Some(k10),
+        ty: IrType::I16,
+        kind: InstKind::Const(10),
+    });
+    f.block_mut(bt).term = Terminator::Br(bm);
+    f.block_mut(bf).insts.push(IrInst {
+        dst: Some(k20),
+        ty: IrType::I16,
+        kind: InstKind::Const(20),
+    });
+    f.block_mut(bf).term = Terminator::Br(bm);
+    f.block_mut(bm).phis.push(PhiNode {
+        dst: r,
+        ty: IrType::I16,
+        incoming: vec![(bc, k5), (bt, k10), (bf, k20)],
+    });
+    f.block_mut(bm).term = Terminator::Ret(Some(r));
+
+    verify_func(&f).unwrap();
+    run_sccp(&mut f);
+    verify_func(&f).unwrap();
+    // `r` must remain a Phi (NOT folded to Const(5))!
+    assert_eq!(
+        f.block(bm).phis.len(),
+        1,
+        "SCCP must not ignore Undef branch successors and fold merge Phi to 5"
+    );
+}

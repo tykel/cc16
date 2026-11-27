@@ -11,16 +11,22 @@ pub fn simplify_cfg(func: &mut IrFunc) -> bool {
     // 1. Fold trivial phis (`phi(x, x)` or `phi(x, self)` -> `x`)
     changed |= fold_trivial_phis(func);
 
-    // 2. Fold CondBr with identical targets -> Br
+    // 2. Fold CondBr with identical targets or trivial Switch -> Br
     for bb in &mut func.blocks {
-        if let Terminator::CondBr {
-            then_bb, else_bb, ..
-        } = bb.term
-        {
-            if then_bb == else_bb {
-                bb.term = Terminator::Br(then_bb);
+        match &bb.term {
+            Terminator::CondBr {
+                then_bb, else_bb, ..
+            } if then_bb == else_bb => {
+                bb.term = Terminator::Br(*then_bb);
                 changed = true;
             }
+            Terminator::Switch {
+                default_bb, cases, ..
+            } if cases.iter().all(|&(_, b)| b == *default_bb) => {
+                bb.term = Terminator::Br(*default_bb);
+                changed = true;
+            }
+            _ => {}
         }
     }
 
@@ -82,13 +88,20 @@ pub fn simplify_cfg(func: &mut IrFunc) -> bool {
 pub fn prune_unreachable(func: &mut IrFunc) -> bool {
     let dom = DomInfo::compute(func);
     let reachable: HashSet<BlockId> = dom.rpo.iter().copied().collect();
+    let preds_by_block: HashMap<BlockId, HashSet<BlockId>> = dom
+        .preds
+        .iter()
+        .map(|(&b, ps)| (b, ps.iter().copied().collect()))
+        .collect();
     if reachable.len() == func.blocks.len() {
-        // Still strip any stale unreachable phi entries if present
+        // Still strip any stale non-predecessor phi entries if present
         let mut stripped = false;
         for bb in &mut func.blocks {
+            let valid_preds = preds_by_block.get(&bb.id);
             for phi in &mut bb.phis {
                 let before = phi.incoming.len();
-                phi.incoming.retain(|(p, _)| reachable.contains(p));
+                phi.incoming
+                    .retain(|(p, _)| valid_preds.map_or(false, |ps| ps.contains(p)));
                 if phi.incoming.len() != before {
                     stripped = true;
                 }
@@ -109,9 +122,17 @@ pub fn prune_unreachable(func: &mut IrFunc) -> bool {
         }
     }
 
+    let mut new_to_old: HashMap<BlockId, BlockId> = HashMap::with_capacity(old_to_new.len());
+    for (&old, &new) in &old_to_new {
+        new_to_old.insert(new, old);
+    }
+
     for bb in &mut new_blocks {
+        let old_bid = new_to_old[&bb.id];
+        let valid_preds = preds_by_block.get(&old_bid);
         for phi in &mut bb.phis {
-            phi.incoming.retain(|(p, _)| old_to_new.contains_key(p));
+            phi.incoming
+                .retain(|(p, _)| valid_preds.map_or(false, |ps| ps.contains(p)) && old_to_new.contains_key(p));
             for (p, _) in &mut phi.incoming {
                 *p = old_to_new[p];
             }
@@ -163,7 +184,20 @@ pub fn fold_trivial_phis(func: &mut IrFunc) -> bool {
                 }
                 if trivial {
                     if let Some(u) = unique {
-                        repl.insert(phi.dst, u);
+                        // Resolve through `repl` to prevent deleting an entire mutual-phi cycle
+                        let mut target = u;
+                        let limit = repl.len();
+                        let mut steps = 0;
+                        while let Some(&next) = repl.get(&target) {
+                            if next == target || steps >= limit {
+                                break;
+                            }
+                            target = next;
+                            steps += 1;
+                        }
+                        if target != phi.dst {
+                            repl.insert(phi.dst, target);
+                        }
                     }
                 }
             }
@@ -181,10 +215,11 @@ pub fn fold_trivial_phis(func: &mut IrFunc) -> bool {
 }
 
 pub fn replace_values(func: &mut IrFunc, repl: &HashMap<ValueId, ValueId>) {
+    let limit = repl.len();
     let resolve = |mut v: ValueId| -> ValueId {
         let mut steps = 0;
         while let Some(&next) = repl.get(&v) {
-            if next == v || steps > 64 {
+            if next == v || steps >= limit {
                 break;
             }
             v = next;
