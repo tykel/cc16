@@ -636,10 +636,11 @@ fn rewrite_spills(func: &mut MFunc, spilled: &[usize], remat_all: &HashMap<Reg, 
                 } else if let Some(&slot) = spill_slot.get(&u) {
                     if reloaded.insert(u) {
                         let t = func.new_unspillable_vreg();
-                        new_insts.push(MInst::FrameAddr { dst: t, slot });
-                        new_insts.push(MInst::Ldm {
+                        new_insts.push(MInst::LoadFrame {
                             dst: t,
-                            addr: t,
+                            slot,
+                            offset: 0,
+                            kind: LoadKind::Word,
                             volatile: false,
                         });
                         remap.insert(u, t);
@@ -671,14 +672,11 @@ fn rewrite_spills(func: &mut MFunc, spilled: &[usize], remat_all: &HashMap<Reg, 
             new_insts.push(inst);
 
             for (t, slot) in stores_after {
-                let addr_tmp = func.new_unspillable_vreg();
-                new_insts.push(MInst::FrameAddr {
-                    dst: addr_tmp,
-                    slot,
-                });
-                new_insts.push(MInst::Stm {
+                new_insts.push(MInst::StoreFrame {
                     val: t,
-                    addr: addr_tmp,
+                    slot,
+                    offset: 0,
+                    is_byte: false,
                     volatile: false,
                 });
             }
@@ -698,10 +696,11 @@ fn rewrite_spills(func: &mut MFunc, spilled: &[usize], remat_all: &HashMap<Reg, 
             } else if let Some(&slot) = spill_slot.get(&u) {
                 if !tremap.contains_key(&u) {
                     let t = func.new_unspillable_vreg();
-                    new_insts.push(MInst::FrameAddr { dst: t, slot });
-                    new_insts.push(MInst::Ldm {
+                    new_insts.push(MInst::LoadFrame {
                         dst: t,
-                        addr: t,
+                        slot,
+                        offset: 0,
+                        kind: LoadKind::Word,
                         volatile: false,
                     });
                     tremap.insert(u, t);

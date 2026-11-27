@@ -23,10 +23,12 @@ pub enum C16Intrinsic {
     Bgc,
     Spr,
     Drw,
+    Rect,
     Flip,
     Rnd,
     Pal,
     Snd0,
+    Snd0c,
     Snd1,
     Snd2,
     Snd3,
@@ -3087,6 +3089,49 @@ impl<'a> Sema<'a> {
         }
     }
 
+    fn try_intrinsic_imm(&mut self, args: &[Expr], idx: usize, max: u16, name: &str) -> Option<u16> {
+        let Some(e) = args.get(idx) else {
+            return Some(0);
+        };
+        match self.eval_ice(e) {
+            Some(v) if v >= 0 && v <= max as i32 => Some(v as u16),
+            Some(v) => {
+                self.diags.error(
+                    e.span,
+                    format!("constant argument {} to '{}' out of range (0..={})", v, name, max),
+                );
+                Some(0)
+            }
+            None => None,
+        }
+    }
+
+    fn const_typed_expr(&self, val: u16, ty: TypeId, span: Span) -> TypedExpr {
+        TypedExpr {
+            kind: TypedExprKind::ConstInt(val),
+            ty,
+            is_lvalue: false,
+            is_volatile: false,
+            span,
+        }
+    }
+
+    fn check_intrinsic_arg(&mut self, args: &[Expr], idx: usize, imm: Option<u16>, target_ty: TypeId, sp: Span) -> TypedExpr {
+        if let Some(v) = imm {
+            let v_norm = if target_ty == self.types.ty_bool {
+                if v != 0 { 1 } else { 0 }
+            } else {
+                v
+            };
+            self.const_typed_expr(v_norm, target_ty, args.get(idx).map(|e| e.span).unwrap_or(sp))
+        } else if let Some(e) = args.get(idx) {
+            let t = self.check_expr_rvalue(e);
+            self.cast_to(t, target_ty)
+        } else {
+            self.const_typed_expr(0, target_ty, sp)
+        }
+    }
+
     fn check_intrinsic(
         &mut self,
         kind: C16Intrinsic,
@@ -3104,7 +3149,11 @@ impl<'a> Sema<'a> {
         };
 
         let (ret_ty, targs, imms) = match kind {
-            C16Intrinsic::Nop | C16Intrinsic::Cls | C16Intrinsic::Vblnk | C16Intrinsic::Snd0 => {
+            C16Intrinsic::Nop
+            | C16Intrinsic::Cls
+            | C16Intrinsic::Vblnk
+            | C16Intrinsic::Snd0
+            | C16Intrinsic::Snd0c => {
                 expect_count(self.diags, 0);
                 (self.types.ty_void, Vec::new(), Vec::new())
             }
@@ -3114,25 +3163,45 @@ impl<'a> Sema<'a> {
             }
             C16Intrinsic::Bgc => {
                 expect_count(self.diags, 1);
-                let c = self.get_intrinsic_imm(args, 0, 15, name);
-                (self.types.ty_void, Vec::new(), vec![c])
+                if let Some(c) = self.try_intrinsic_imm(args, 0, 15, name) {
+                    (self.types.ty_void, Vec::new(), vec![c])
+                } else {
+                    let c = self.check_intrinsic_arg(args, 0, None, self.types.ty_u16, sp);
+                    (self.types.ty_void, vec![c], Vec::new())
+                }
             }
             C16Intrinsic::Spr => {
                 expect_count(self.diags, 2);
-                let w = self.get_intrinsic_imm(args, 0, 255, name);
-                let h = self.get_intrinsic_imm(args, 1, 255, name);
-                (self.types.ty_void, Vec::new(), vec![(h << 8) | w])
+                let w_imm = self.try_intrinsic_imm(args, 0, 255, name);
+                let h_imm = self.try_intrinsic_imm(args, 1, 255, name);
+                if let (Some(w), Some(h)) = (w_imm, h_imm) {
+                    (self.types.ty_void, Vec::new(), vec![(h << 8) | w])
+                } else {
+                    let w = self.check_intrinsic_arg(args, 0, w_imm, self.types.ty_u16, sp);
+                    let h = self.check_intrinsic_arg(args, 1, h_imm, self.types.ty_u16, sp);
+                    (self.types.ty_void, vec![w, h], Vec::new())
+                }
             }
             C16Intrinsic::Flip => {
                 expect_count(self.diags, 2);
-                let h = self.get_intrinsic_imm(args, 0, 1, name);
-                let v = self.get_intrinsic_imm(args, 1, 1, name);
-                (self.types.ty_void, Vec::new(), vec![h, v])
+                let h_imm = self.try_intrinsic_imm(args, 0, 1, name);
+                let v_imm = self.try_intrinsic_imm(args, 1, 1, name);
+                if let (Some(h), Some(v)) = (h_imm, v_imm) {
+                    (self.types.ty_void, Vec::new(), vec![h, v])
+                } else {
+                    let h = self.check_intrinsic_arg(args, 0, h_imm, self.types.ty_bool, sp);
+                    let v = self.check_intrinsic_arg(args, 1, v_imm, self.types.ty_bool, sp);
+                    (self.types.ty_void, vec![h, v], Vec::new())
+                }
             }
             C16Intrinsic::Rnd => {
                 expect_count(self.diags, 1);
-                let m = self.get_intrinsic_imm(args, 0, u16::MAX, name);
-                (self.types.ty_u16, Vec::new(), vec![m])
+                if let Some(m) = self.try_intrinsic_imm(args, 0, u16::MAX, name) {
+                    (self.types.ty_u16, Vec::new(), vec![m])
+                } else {
+                    let m = self.check_intrinsic_arg(args, 0, None, self.types.ty_u16, sp);
+                    (self.types.ty_u16, vec![m], Vec::new())
+                }
             }
             C16Intrinsic::Snd1 | C16Intrinsic::Snd2 | C16Intrinsic::Snd3 => {
                 expect_count(self.diags, 1);
@@ -3141,46 +3210,38 @@ impl<'a> Sema<'a> {
             }
             C16Intrinsic::Sng => {
                 expect_count(self.diags, 2);
-                let ad = self.get_intrinsic_imm(args, 0, 255, name);
-                let vtsr = self.get_intrinsic_imm(args, 1, u16::MAX, name);
-                (self.types.ty_void, Vec::new(), vec![ad, vtsr])
+                let ad_imm = self.try_intrinsic_imm(args, 0, 255, name);
+                let vtsr_imm = self.try_intrinsic_imm(args, 1, u16::MAX, name);
+                if let (Some(ad), Some(vtsr)) = (ad_imm, vtsr_imm) {
+                    (self.types.ty_void, Vec::new(), vec![ad, vtsr])
+                } else {
+                    let ad = self.check_intrinsic_arg(args, 0, ad_imm, self.types.ty_u16, sp);
+                    let vtsr = self.check_intrinsic_arg(args, 1, vtsr_imm, self.types.ty_u16, sp);
+                    (self.types.ty_void, vec![ad, vtsr], Vec::new())
+                }
             }
             C16Intrinsic::Snc => {
                 expect_count(self.diags, 1);
-                let ch = self.get_intrinsic_imm(args, 0, 3, name);
-                (self.types.ty_void, Vec::new(), vec![ch])
+                if let Some(ch) = self.try_intrinsic_imm(args, 0, 3, name) {
+                    (self.types.ty_void, Vec::new(), vec![ch])
+                } else {
+                    let ch = self.check_intrinsic_arg(args, 0, None, self.types.ty_u16, sp);
+                    (self.types.ty_void, vec![ch], Vec::new())
+                }
             }
             C16Intrinsic::Snp => {
                 expect_count(self.diags, 2);
-                let freq = if let Some(a0) = args.first() {
-                    let t = self.check_expr_rvalue(a0);
-                    self.cast_to(t, self.types.ty_u16)
+                let freq = self.check_intrinsic_arg(args, 0, None, self.types.ty_u16, sp);
+                if let Some(ms) = self.try_intrinsic_imm(args, 1, u16::MAX, name) {
+                    (self.types.ty_void, vec![freq], vec![ms])
                 } else {
-                    TypedExpr {
-                        kind: TypedExprKind::ConstInt(0),
-                        ty: self.types.ty_u16,
-                        is_lvalue: false,
-                        is_volatile: false,
-                        span: sp,
-                    }
-                };
-                let ms = self.get_intrinsic_imm(args, 1, u16::MAX, name);
-                (self.types.ty_void, vec![freq], vec![ms])
+                    let ms = self.check_intrinsic_arg(args, 1, None, self.types.ty_u16, sp);
+                    (self.types.ty_void, vec![freq, ms], Vec::new())
+                }
             }
             C16Intrinsic::Pal => {
                 expect_count(self.diags, 1);
-                let ptr = if let Some(a0) = args.first() {
-                    let t = self.check_expr_rvalue(a0);
-                    self.cast_to(t, self.types.ty_void_ptr)
-                } else {
-                    TypedExpr {
-                        kind: TypedExprKind::ConstInt(0),
-                        ty: self.types.ty_void_ptr,
-                        is_lvalue: false,
-                        is_volatile: false,
-                        span: sp,
-                    }
-                };
+                let ptr = self.check_intrinsic_arg(args, 0, None, self.types.ty_void_ptr, sp);
                 (self.types.ty_void, vec![ptr], Vec::new())
             }
             C16Intrinsic::Drw => {
@@ -3193,6 +3254,19 @@ impl<'a> Sema<'a> {
                     v.push(self.cast_to(x, self.types.ty_i16));
                     v.push(self.cast_to(y, self.types.ty_i16));
                     v.push(self.cast_to(p, self.types.ty_void_ptr));
+                }
+                (self.types.ty_bool, v, Vec::new())
+            }
+            C16Intrinsic::Rect => {
+                expect_count(self.diags, 3);
+                let mut v = Vec::new();
+                if args.len() >= 3 {
+                    let x = self.check_expr_rvalue(&args[0]);
+                    let y = self.check_expr_rvalue(&args[1]);
+                    let c = self.check_expr_rvalue(&args[2]);
+                    v.push(self.cast_to(x, self.types.ty_i16));
+                    v.push(self.cast_to(y, self.types.ty_i16));
+                    v.push(self.cast_to(c, self.types.ty_u16));
                 }
                 (self.types.ty_bool, v, Vec::new())
             }
@@ -3220,10 +3294,12 @@ fn lookup_intrinsic(name: &str) -> Option<C16Intrinsic> {
         "__c16_bgc" => C16Intrinsic::Bgc,
         "__c16_spr" => C16Intrinsic::Spr,
         "__c16_drw" => C16Intrinsic::Drw,
+        "__c16_rect" => C16Intrinsic::Rect,
         "__c16_flip" => C16Intrinsic::Flip,
         "__c16_rnd" => C16Intrinsic::Rnd,
         "__c16_pal" => C16Intrinsic::Pal,
         "__c16_snd0" => C16Intrinsic::Snd0,
+        "__c16_snd0c" => C16Intrinsic::Snd0c,
         "__c16_snd1" => C16Intrinsic::Snd1,
         "__c16_snd2" => C16Intrinsic::Snd2,
         "__c16_snd3" => C16Intrinsic::Snd3,

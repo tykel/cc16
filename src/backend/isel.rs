@@ -6,7 +6,62 @@ use crate::frontend::types::align_up;
 use crate::ir::dom::DomInfo;
 use crate::ir::*;
 
-/// Lowers an SSA `IrFunc` (after critical-edge splitting) to Chip16 `MFunc`.
+struct AddrContext<'a> {
+    val_reg: &'a HashMap<ValueId, Reg>,
+    const_vals: &'a HashMap<ValueId, u16>,
+    global_syms: &'a HashMap<ValueId, String>,
+    stack_addrs: &'a HashMap<ValueId, AllocaId>,
+    add_const: &'a HashMap<ValueId, (ValueId, u16)>,
+    non_mem_uses: &'a HashSet<ValueId>,
+}
+
+enum AddrTarget {
+    Abs(u16),
+    Sym(String),
+    Frame(SlotRef, u16),
+    RegOff(Reg, u16),
+}
+
+impl<'a> AddrContext<'a> {
+    fn resolve(&self, ptr: ValueId) -> AddrTarget {
+        let mut cur = ptr;
+        let mut off: u16 = 0;
+        let mut hops = 0usize;
+        // Walk pointer + constant offset chains (bounded for safety)
+        while hops < 16 {
+            if let Some(&(base, delta)) = self.add_const.get(&cur) {
+                // Only fold through `cur` if `cur` isn't also needed as a non-address value,
+                // OR if the chain bottoms out in a zero-register Frame/Abs base.
+                cur = base;
+                off = off.wrapping_add(delta);
+                hops += 1;
+            } else {
+                break;
+            }
+        }
+
+        if let Some(&aid) = self.stack_addrs.get(&cur) {
+            return AddrTarget::Frame(SlotRef::Local(aid), off);
+        }
+        if let Some(&c) = self.const_vals.get(&cur) {
+            return AddrTarget::Abs(c.wrapping_add(off));
+        }
+        if off == 0 {
+            if let Some(sym) = self.global_syms.get(&cur) {
+                return AddrTarget::Sym(sym.clone());
+            }
+        }
+
+        // For register+displacement, only fold if `ptr` itself isn't already needed for
+        // non-memory uses (avoiding extending both `base` and `ptr` live ranges).
+        if hops > 0 && !self.non_mem_uses.contains(&ptr) {
+            return AddrTarget::RegOff(self.val_reg[&cur], off);
+        }
+        AddrTarget::RegOff(self.val_reg[&ptr], 0)
+    }
+}
+
+/// Lowers an SSA `IrFunc` (after critical-edge splitting) to Chip16 v2.0 `MFunc`.
 pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
     let dom = DomInfo::compute(func);
     let loop_depth_map = dom.loop_depths();
@@ -41,9 +96,10 @@ pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
         val_reg.insert(ValueId(v_idx as u32), r);
     }
 
-    // Identify constant values and direct-symbol addresses for folding
+    // Pass 1: Identify constants, direct symbols, stack allocas, and use counts
     let mut const_vals: HashMap<ValueId, u16> = HashMap::new();
     let mut global_syms: HashMap<ValueId, String> = HashMap::new();
+    let mut stack_addrs: HashMap<ValueId, AllocaId> = HashMap::new();
     let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
     for bb in &func.blocks {
         for phi in &bb.phis {
@@ -60,6 +116,9 @@ pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
                     InstKind::GlobalAddr(s) => {
                         global_syms.insert(d, s.clone());
                     }
+                    InstKind::StackAddr(aid) => {
+                        stack_addrs.insert(d, *aid);
+                    }
                     _ => {}
                 }
             }
@@ -68,6 +127,68 @@ pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
         bb.term
             .for_each_use(|u| *use_counts.entry(u).or_insert(0) += 1);
     }
+
+    // Pass 2: Identify `base + const` / `base - const` chains and non-memory uses
+    let mut add_const: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst {
+                if let InstKind::BinOp { op, lhs, rhs } = inst.kind {
+                    match op {
+                        IrBinOp::Add => {
+                            if let Some(&c) = const_vals.get(&rhs) {
+                                add_const.insert(d, (lhs, c));
+                            } else if let Some(&c) = const_vals.get(&lhs) {
+                                add_const.insert(d, (rhs, c));
+                            }
+                        }
+                        IrBinOp::Sub => {
+                            if let Some(&c) = const_vals.get(&rhs) {
+                                add_const.insert(d, (lhs, 0u16.wrapping_sub(c)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut non_mem_uses: HashSet<ValueId> = HashSet::new();
+    for bb in &func.blocks {
+        for phi in &bb.phis {
+            for &(_, v) in &phi.incoming {
+                non_mem_uses.insert(v);
+            }
+        }
+        for inst in &bb.insts {
+            match &inst.kind {
+                InstKind::Load { .. } => {}
+                InstKind::Store { val, .. } => {
+                    non_mem_uses.insert(*val);
+                }
+                InstKind::BinOp { .. }
+                    if inst.dst.map(|d| add_const.contains_key(&d)).unwrap_or(false) => {}
+                _ => {
+                    inst.for_each_use(|u| {
+                        non_mem_uses.insert(u);
+                    });
+                }
+            }
+        }
+        bb.term.for_each_use(|u| {
+            non_mem_uses.insert(u);
+        });
+    }
+
+    let addr_ctx = AddrContext {
+        val_reg: &val_reg,
+        const_vals: &const_vals,
+        global_syms: &global_syms,
+        stack_addrs: &stack_addrs,
+        add_const: &add_const,
+        non_mem_uses: &non_mem_uses,
+    };
 
     // Create all MBlocks upfront
     for bb in &func.blocks {
@@ -109,34 +230,14 @@ pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
                 });
                 next_arg_reg += 1;
             } else {
-                let addr = mfunc.new_vreg();
-                entry_insts.push(MInst::FrameAddr {
-                    dst: addr,
-                    slot: SlotRef::Incoming(incoming_off),
-                });
-                entry_insts.push(MInst::Ldm {
+                // Single v2.0 RF-relative ldm/ldb/ldbs directly from incoming slot!
+                entry_insts.push(MInst::LoadFrame {
                     dst,
-                    addr,
+                    slot: SlotRef::Incoming(incoming_off),
+                    offset: 0,
+                    kind: LoadKind::from_ir_type(p.ty),
                     volatile: false,
                 });
-                if p.ty == IrType::U8 {
-                    entry_insts.push(MInst::AluImm {
-                        op: AluOp::And,
-                        dst,
-                        imm: 0x00FF,
-                    });
-                } else if p.ty == IrType::I8 {
-                    entry_insts.push(MInst::ShiftImm {
-                        op: ShiftOp::Shl,
-                        dst,
-                        count: 8,
-                    });
-                    entry_insts.push(MInst::ShiftImm {
-                        op: ShiftOp::Sar,
-                        dst,
-                        count: 8,
-                    });
-                }
                 incoming_off += 2;
             }
         }
@@ -152,7 +253,7 @@ pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
     for bb in &func.blocks {
         let bidx = bb.id.0 as usize;
 
-        // Check if terminator CondBr can fuse with an immediately-producing ICmp or Drw in this block
+        // Check if terminator CondBr can fuse with an immediately-producing ICmp, Drw, or Rect
         let mut fused_val: Option<ValueId> = None;
         let mut fused_term: Option<MTerm> = None;
 
@@ -213,6 +314,24 @@ pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
                                 miss_bb: else_bb.0 as usize,
                             });
                         }
+                        InstKind::Intrinsic {
+                            kind: C16Intrinsic::Rect,
+                            args,
+                            ..
+                        } if args.len() == 3
+                            && bb.insts[prod_idx + 1..]
+                                .iter()
+                                .all(|i| !i.has_side_effects() && !i.writes_memory()) =>
+                        {
+                            fused_val = Some(cond);
+                            fused_term = Some(MTerm::RectBr {
+                                x: val_reg[&args[0]],
+                                y: val_reg[&args[1]],
+                                color: val_reg[&args[2]],
+                                hit_bb: then_bb.0 as usize,
+                                miss_bb: else_bb.0 as usize,
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -232,14 +351,13 @@ pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
                 &const_vals,
                 &global_syms,
                 &use_counts,
+                &addr_ctx,
                 &mut mfunc,
                 &mut out,
             );
         }
 
         // Parallel-copy Phi lowering right before terminator!
-        // Because critical edges were split, if a successor `S` has Phis referencing `bb.id`,
-        // `bb` has `S` as its unique target (no conflict between different edges).
         for succ in bb.term.successors() {
             let succ_bb = func.block(succ);
             if succ_bb.phis.is_empty() {
@@ -313,7 +431,7 @@ pub fn select_func(func: &IrFunc, label_prefix: &str) -> MFunc {
         mfunc.blocks.push(eb);
     }
 
-    // Eliminate dead pure definitions (e.g. Const / GlobalAddr folded into immediates or symbols)
+    // Eliminate dead pure definitions (e.g. Const / GlobalAddr / folded address adds)
     eliminate_dead_pure_defs(&mut mfunc);
 
     mfunc
@@ -327,8 +445,18 @@ fn eliminate_dead_pure_defs(mfunc: &mut MFunc) {
             for inst in &bb.insts {
                 buf.clear();
                 inst.uses(&mut buf);
+                // Destructive 2-op ALU/shift self-uses (`dst = dst op imm/reg`) must not
+                // keep an otherwise dead SSA virtual register alive.
+                let self_def = match inst {
+                    MInst::AluImm { dst, .. }
+                    | MInst::ShiftImm { dst, .. }
+                    | MInst::ShiftReg { dst, .. } => Some(*dst),
+                    _ => None,
+                };
                 for &r in &buf {
-                    used.insert(r);
+                    if self_def != Some(r) {
+                        used.insert(r);
+                    }
                 }
             }
             buf.clear();
@@ -344,7 +472,21 @@ fn eliminate_dead_pure_defs(mfunc: &mut MFunc) {
                 MInst::Ldi { dst, .. }
                 | MInst::LdiSym { dst, .. }
                 | MInst::FrameAddr { dst, .. }
-                | MInst::Mov { dst, .. } => matches!(dst, Reg::Phys(_)) || used.contains(dst),
+                | MInst::Mov { dst, .. }
+                | MInst::Not { dst, .. }
+                | MInst::Neg { dst, .. }
+                | MInst::ShiftImm { dst, .. }
+                | MInst::ShiftReg { dst, .. } => matches!(dst, Reg::Phys(_)) || used.contains(dst),
+                MInst::Alu3 {
+                    op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Mul,
+                    dst,
+                    ..
+                }
+                | MInst::AluImm {
+                    op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Mul,
+                    dst,
+                    ..
+                } => matches!(dst, Reg::Phys(_)) || used.contains(dst),
                 _ => true,
             });
             if bb.insts.len() != before {
@@ -365,6 +507,7 @@ fn lower_inst(
     const_vals: &HashMap<ValueId, u16>,
     global_syms: &HashMap<ValueId, String>,
     use_counts: &HashMap<ValueId, usize>,
+    addr_ctx: &AddrContext<'_>,
     mfunc: &mut MFunc,
     out: &mut Vec<MInst>,
 ) {
@@ -409,36 +552,34 @@ fn lower_inst(
             let Some(d) = dst else {
                 return;
             };
-            if let Some(sym) = global_syms.get(ptr) {
-                out.push(MInst::LdmSym {
+            let kind = LoadKind::from_ir_type(*ty);
+            match addr_ctx.resolve(*ptr) {
+                AddrTarget::Abs(addr) => out.push(MInst::LoadAbs {
                     dst: d,
-                    sym: sym.clone(),
+                    addr,
+                    kind,
                     volatile: *volatile,
-                });
-            } else {
-                out.push(MInst::Ldm {
+                }),
+                AddrTarget::Sym(sym) => out.push(MInst::LoadSym {
                     dst: d,
-                    addr: val_reg[ptr],
+                    sym,
+                    kind,
                     volatile: *volatile,
-                });
-            }
-            if *ty == IrType::U8 {
-                out.push(MInst::AluImm {
-                    op: AluOp::And,
+                }),
+                AddrTarget::Frame(slot, offset) => out.push(MInst::LoadFrame {
                     dst: d,
-                    imm: 0x00FF,
-                });
-            } else if *ty == IrType::I8 {
-                out.push(MInst::ShiftImm {
-                    op: ShiftOp::Shl,
+                    slot,
+                    offset,
+                    kind,
+                    volatile: *volatile,
+                }),
+                AddrTarget::RegOff(base, offset) => out.push(MInst::LoadReg {
                     dst: d,
-                    count: 8,
-                });
-                out.push(MInst::ShiftImm {
-                    op: ShiftOp::Sar,
-                    dst: d,
-                    count: 8,
-                });
+                    base,
+                    offset,
+                    kind,
+                    volatile: *volatile,
+                }),
             }
         }
         InstKind::Store {
@@ -448,86 +589,34 @@ fn lower_inst(
             volatile,
         } => {
             let vr = val_reg[val];
-            if ty.is_8bit() {
-                // 8-bit RMW preserving high byte AND preserving `vr` via copy!
-                let tmp = mfunc.new_vreg();
-                let masked = mfunc.new_vreg();
-                if let Some(sym) = global_syms.get(ptr) {
-                    out.push(MInst::LdmSym {
-                        dst: tmp,
-                        sym: sym.clone(),
-                        volatile: *volatile,
-                    });
-                    out.push(MInst::AluImm {
-                        op: AluOp::And,
-                        dst: tmp,
-                        imm: 0xFF00,
-                    });
-                    out.push(MInst::Mov {
-                        dst: masked,
-                        src: vr,
-                    });
-                    out.push(MInst::AluImm {
-                        op: AluOp::And,
-                        dst: masked,
-                        imm: 0x00FF,
-                    });
-                    out.push(MInst::Alu3 {
-                        op: AluOp::Or,
-                        dst: tmp,
-                        lhs: tmp,
-                        rhs: masked,
-                    });
-                    out.push(MInst::StmSym {
-                        val: tmp,
-                        sym: sym.clone(),
-                        volatile: *volatile,
-                    });
-                } else {
-                    let ar = val_reg[ptr];
-                    out.push(MInst::Ldm {
-                        dst: tmp,
-                        addr: ar,
-                        volatile: *volatile,
-                    });
-                    out.push(MInst::AluImm {
-                        op: AluOp::And,
-                        dst: tmp,
-                        imm: 0xFF00,
-                    });
-                    out.push(MInst::Mov {
-                        dst: masked,
-                        src: vr,
-                    });
-                    out.push(MInst::AluImm {
-                        op: AluOp::And,
-                        dst: masked,
-                        imm: 0x00FF,
-                    });
-                    out.push(MInst::Alu3 {
-                        op: AluOp::Or,
-                        dst: tmp,
-                        lhs: tmp,
-                        rhs: masked,
-                    });
-                    out.push(MInst::Stm {
-                        val: tmp,
-                        addr: ar,
-                        volatile: *volatile,
-                    });
-                }
-            } else if let Some(sym) = global_syms.get(ptr) {
-                out.push(MInst::StmSym {
+            let is_byte = ty.is_8bit();
+            match addr_ctx.resolve(*ptr) {
+                AddrTarget::Abs(addr) => out.push(MInst::StoreAbs {
                     val: vr,
-                    sym: sym.clone(),
+                    addr,
+                    is_byte,
                     volatile: *volatile,
-                });
-            } else {
-                out.push(MInst::Stm {
+                }),
+                AddrTarget::Sym(sym) => out.push(MInst::StoreSym {
                     val: vr,
-                    addr: val_reg[ptr],
+                    sym,
+                    is_byte,
                     volatile: *volatile,
-                });
+                }),
+                AddrTarget::Frame(slot, offset) => out.push(MInst::StoreFrame {
+                    val: vr,
+                    slot,
+                    offset,
+                    is_byte,
+                    volatile: *volatile,
+                }),
+                AddrTarget::RegOff(base, offset) => out.push(MInst::StoreReg {
+                    val: vr,
+                    base,
+                    offset,
+                    is_byte,
+                    volatile: *volatile,
+                }),
             }
         }
         InstKind::UnaryOp { op, val } => {
@@ -542,33 +631,6 @@ fn lower_inst(
             let Some(d) = dst else { return };
             let lr = val_reg[lhs];
             let rr = val_reg[rhs];
-
-            // Unsigned 16-bit div/rem -> runtime helpers `___udiv16` / `___urem16`
-            if matches!(op, IrBinOp::UDiv | IrBinOp::URem) {
-                let helper = if *op == IrBinOp::UDiv {
-                    "___udiv16"
-                } else {
-                    "___urem16"
-                };
-                out.push(MInst::Mov {
-                    dst: Reg::Phys(0),
-                    src: lr,
-                });
-                out.push(MInst::Mov {
-                    dst: Reg::Phys(1),
-                    src: rr,
-                });
-                out.push(MInst::Call {
-                    target: MCallTarget::Direct(helper.to_string()),
-                    arg_regs: 2,
-                    has_ret: true,
-                });
-                out.push(MInst::Mov {
-                    dst: d,
-                    src: Reg::Phys(0),
-                });
-                return;
-            }
 
             // Shifts (2-operand destructive -> MOV + Shift)
             if matches!(op, IrBinOp::Shl | IrBinOp::LShr | IrBinOp::AShr) {
@@ -609,6 +671,8 @@ fn lower_inst(
                 IrBinOp::Mul => AluOp::Mul,
                 IrBinOp::SDiv => AluOp::Div,
                 IrBinOp::SRem => AluOp::Rem,
+                IrBinOp::UDiv => AluOp::DivU,
+                IrBinOp::URem => AluOp::RemU,
                 IrBinOp::And => AluOp::And,
                 IrBinOp::Or => AluOp::Or,
                 IrBinOp::Xor => AluOp::Xor,
@@ -752,14 +816,11 @@ fn lower_inst(
                             reg_moves.push((next_reg, vr));
                             next_reg += 1;
                         } else {
-                            let slot_addr = mfunc.new_vreg();
-                            out.push(MInst::FrameAddr {
-                                dst: slot_addr,
-                                slot: SlotRef::Outgoing(out_off),
-                            });
-                            out.push(MInst::Stm {
+                            out.push(MInst::StoreFrame {
                                 val: vr,
-                                addr: slot_addr,
+                                slot: SlotRef::Outgoing(out_off),
+                                offset: 0,
+                                is_byte: false,
                                 volatile: false,
                             });
                             out_off += 2;
@@ -779,7 +840,6 @@ fn lower_inst(
 
             mfunc.max_outgoing_bytes = mfunc.max_outgoing_bytes.max(out_off);
 
-            // If indirect call, save callee reg into a fresh VReg (IRC won't clobber it with R0..R3)
             let mtarget = match callee {
                 CallTarget::Direct(s) => MCallTarget::Direct(s.clone()),
                 CallTarget::Indirect(v) => MCallTarget::Indirect(val_reg[v]),
@@ -810,15 +870,93 @@ fn lower_inst(
             C16Intrinsic::Nop => out.push(MInst::Nop),
             C16Intrinsic::Cls => out.push(MInst::Cls),
             C16Intrinsic::Vblnk => out.push(MInst::Vblnk),
-            C16Intrinsic::Bgc => out.push(MInst::Bgc(imms[0] as u8)),
-            C16Intrinsic::Spr => out.push(MInst::Spr(imms[0])),
-            C16Intrinsic::Flip => out.push(MInst::Flip(imms[0] as u8, imms[1] as u8)),
+            C16Intrinsic::Bgc => {
+                if let Some(&c) = imms.first() {
+                    out.push(MInst::Bgc((c & 0x0f) as u8));
+                } else if let Some(a0) = args.first() {
+                    if let Some(&c) = const_vals.get(a0) {
+                        out.push(MInst::Bgc((c & 0x0f) as u8));
+                    } else {
+                        out.push(MInst::BgcReg(val_reg[a0]));
+                    }
+                }
+            }
+            C16Intrinsic::Spr => {
+                if let Some(&wh) = imms.first() {
+                    out.push(MInst::Spr(wh));
+                } else if args.len() == 2 {
+                    if let (Some(&w), Some(&h)) = (const_vals.get(&args[0]), const_vals.get(&args[1])) {
+                        out.push(MInst::Spr(((h & 0xff) << 8) | (w & 0xff)));
+                    } else {
+                        out.push(MInst::SprReg {
+                            w: val_reg[&args[0]],
+                            h: val_reg[&args[1]],
+                        });
+                    }
+                }
+            }
+            C16Intrinsic::Flip => {
+                if imms.len() >= 2 {
+                    out.push(MInst::Flip((imms[0] & 1) as u8, (imms[1] & 1) as u8));
+                } else if args.len() == 2 {
+                    let hc = const_vals.get(&args[0]).copied();
+                    let vc = const_vals.get(&args[1]).copied();
+                    match (hc, vc) {
+                        (Some(h), Some(v)) => {
+                            out.push(MInst::Flip(u8::from(h != 0), u8::from(v != 0)));
+                        }
+                        (Some(0), None) => {
+                            out.push(MInst::FlipReg(val_reg[&args[1]]));
+                        }
+                        (None, Some(0)) => {
+                            let tmp = mfunc.new_vreg();
+                            out.push(MInst::Mov {
+                                dst: tmp,
+                                src: val_reg[&args[0]],
+                            });
+                            out.push(MInst::ShiftImm {
+                                op: ShiftOp::Shl,
+                                dst: tmp,
+                                count: 1,
+                            });
+                            out.push(MInst::FlipReg(tmp));
+                        }
+                        _ => {
+                            let tmp = mfunc.new_vreg();
+                            out.push(MInst::Mov {
+                                dst: tmp,
+                                src: val_reg[&args[0]],
+                            });
+                            out.push(MInst::ShiftImm {
+                                op: ShiftOp::Shl,
+                                dst: tmp,
+                                count: 1,
+                            });
+                            out.push(MInst::Alu3 {
+                                op: AluOp::Or,
+                                dst: tmp,
+                                lhs: tmp,
+                                rhs: val_reg[&args[1]],
+                            });
+                            out.push(MInst::FlipReg(tmp));
+                        }
+                    }
+                }
+            }
             C16Intrinsic::Rnd => {
                 if let Some(d) = dst {
-                    out.push(MInst::Rnd {
-                        dst: d,
-                        max: imms[0],
-                    });
+                    if let Some(&max) = imms.first() {
+                        out.push(MInst::Rnd { dst: d, max });
+                    } else if let Some(a0) = args.first() {
+                        if let Some(&max) = const_vals.get(a0) {
+                            out.push(MInst::Rnd { dst: d, max });
+                        } else {
+                            out.push(MInst::RndReg {
+                                dst: d,
+                                max: val_reg[a0],
+                            });
+                        }
+                    }
                 }
             }
             C16Intrinsic::Drw => {
@@ -845,6 +983,30 @@ fn lower_inst(
                     }
                 }
             }
+            C16Intrinsic::Rect => {
+                if args.len() == 3 {
+                    let ret_used = inst
+                        .dst
+                        .map(|id| use_counts.get(&id).copied().unwrap_or(0) > 0)
+                        .unwrap_or(false);
+                    if ret_used {
+                        if let Some(d) = dst {
+                            out.push(MInst::RectSet {
+                                dst: d,
+                                x: val_reg[&args[0]],
+                                y: val_reg[&args[1]],
+                                color: val_reg[&args[2]],
+                            });
+                        }
+                    } else {
+                        out.push(MInst::Rect {
+                            x: val_reg[&args[0]],
+                            y: val_reg[&args[1]],
+                            color: val_reg[&args[2]],
+                        });
+                    }
+                }
+            }
             C16Intrinsic::Pal => {
                 if let Some(a0) = args.first() {
                     if let Some(sym) = global_syms.get(a0) {
@@ -855,22 +1017,65 @@ fn lower_inst(
                 }
             }
             C16Intrinsic::Snd0 => out.push(MInst::Snd0),
+            C16Intrinsic::Snd0c => out.push(MInst::Snd0c),
             C16Intrinsic::Snd1 => out.push(MInst::Snd1(imms[0])),
             C16Intrinsic::Snd2 => out.push(MInst::Snd2(imms[0])),
             C16Intrinsic::Snd3 => out.push(MInst::Snd3(imms[0])),
             C16Intrinsic::Snp => {
                 if let Some(a0) = args.first() {
-                    out.push(MInst::Snp {
-                        freq: val_reg[a0],
-                        ms: imms[0],
-                    });
+                    if let Some(&ms) = imms.first() {
+                        out.push(MInst::Snp {
+                            freq: val_reg[a0],
+                            ms,
+                        });
+                    } else if let Some(a1) = args.get(1) {
+                        if let Some(&ms) = const_vals.get(a1) {
+                            out.push(MInst::Snp {
+                                freq: val_reg[a0],
+                                ms,
+                            });
+                        } else {
+                            out.push(MInst::SnpReg {
+                                freq: val_reg[a0],
+                                ms: val_reg[a1],
+                            });
+                        }
+                    }
                 }
             }
-            C16Intrinsic::Sng => out.push(MInst::Sng {
-                ad: imms[0] as u8,
-                vtsr: imms[1],
-            }),
-            C16Intrinsic::Snc => out.push(MInst::Snc(imms[0] as u8)),
+            C16Intrinsic::Sng => {
+                if imms.len() >= 2 {
+                    out.push(MInst::Sng {
+                        ad: imms[0] as u8,
+                        vtsr: imms[1],
+                    });
+                } else if args.len() == 2 {
+                    if let (Some(&ad), Some(&vtsr)) =
+                        (const_vals.get(&args[0]), const_vals.get(&args[1]))
+                    {
+                        out.push(MInst::Sng {
+                            ad: (ad & 0xff) as u8,
+                            vtsr,
+                        });
+                    } else {
+                        out.push(MInst::SngReg {
+                            ad: val_reg[&args[0]],
+                            vtsr: val_reg[&args[1]],
+                        });
+                    }
+                }
+            }
+            C16Intrinsic::Snc => {
+                if let Some(&ch) = imms.first() {
+                    out.push(MInst::Snc((ch & 3) as u8));
+                } else if let Some(a0) = args.first() {
+                    if let Some(&ch) = const_vals.get(a0) {
+                        out.push(MInst::Snc((ch & 3) as u8));
+                    } else {
+                        out.push(MInst::SncReg(val_reg[a0]));
+                    }
+                }
+            }
             C16Intrinsic::StackPtr => {
                 if let Some(d) = dst {
                     out.push(MInst::Mov {
@@ -897,52 +1102,39 @@ fn emit_inline_or_call_memcpy(
     if size <= 8 {
         let mut off: u16 = 0;
         while off + 2 <= size {
-            let s_addr = if off == 0 {
-                src_ptr
-            } else {
-                let t = mfunc.new_vreg();
-                out.push(MInst::Mov { dst: t, src: src_ptr });
-                out.push(MInst::AluImm { op: AluOp::Add, dst: t, imm: off });
-                t
-            };
-            let d_addr = if off == 0 {
-                dst_ptr
-            } else {
-                let t = mfunc.new_vreg();
-                out.push(MInst::Mov { dst: t, src: dst_ptr });
-                out.push(MInst::AluImm { op: AluOp::Add, dst: t, imm: off });
-                t
-            };
             let w = mfunc.new_vreg();
-            out.push(MInst::Ldm { dst: w, addr: s_addr, volatile: false });
-            out.push(MInst::Stm { val: w, addr: d_addr, volatile: false });
+            out.push(MInst::LoadReg {
+                dst: w,
+                base: src_ptr,
+                offset: off,
+                kind: LoadKind::Word,
+                volatile: false,
+            });
+            out.push(MInst::StoreReg {
+                val: w,
+                base: dst_ptr,
+                offset: off,
+                is_byte: false,
+                volatile: false,
+            });
             off += 2;
         }
         if off < size {
-            let s_addr = if off == 0 {
-                src_ptr
-            } else {
-                let t = mfunc.new_vreg();
-                out.push(MInst::Mov { dst: t, src: src_ptr });
-                out.push(MInst::AluImm { op: AluOp::Add, dst: t, imm: off });
-                t
-            };
-            let d_addr = if off == 0 {
-                dst_ptr
-            } else {
-                let t = mfunc.new_vreg();
-                out.push(MInst::Mov { dst: t, src: dst_ptr });
-                out.push(MInst::AluImm { op: AluOp::Add, dst: t, imm: off });
-                t
-            };
             let sb = mfunc.new_vreg();
-            let db = mfunc.new_vreg();
-            out.push(MInst::Ldm { dst: sb, addr: s_addr, volatile: false });
-            out.push(MInst::AluImm { op: AluOp::And, dst: sb, imm: 0x00FF });
-            out.push(MInst::Ldm { dst: db, addr: d_addr, volatile: false });
-            out.push(MInst::AluImm { op: AluOp::And, dst: db, imm: 0xFF00 });
-            out.push(MInst::Alu3 { op: AluOp::Or, dst: db, lhs: db, rhs: sb });
-            out.push(MInst::Stm { val: db, addr: d_addr, volatile: false });
+            out.push(MInst::LoadReg {
+                dst: sb,
+                base: src_ptr,
+                offset: off,
+                kind: LoadKind::ByteU,
+                volatile: false,
+            });
+            out.push(MInst::StoreReg {
+                val: sb,
+                base: dst_ptr,
+                offset: off,
+                is_byte: true,
+                volatile: false,
+            });
         }
         return;
     }
@@ -976,33 +1168,23 @@ fn emit_inline_or_call_memset(
         out.push(MInst::Ldi { dst: wreg, imm: word });
         let mut off: u16 = 0;
         while off + 2 <= size {
-            let d_addr = if off == 0 {
-                dst_ptr
-            } else {
-                let t = mfunc.new_vreg();
-                out.push(MInst::Mov { dst: t, src: dst_ptr });
-                out.push(MInst::AluImm { op: AluOp::Add, dst: t, imm: off });
-                t
-            };
-            out.push(MInst::Stm { val: wreg, addr: d_addr, volatile: false });
+            out.push(MInst::StoreReg {
+                val: wreg,
+                base: dst_ptr,
+                offset: off,
+                is_byte: false,
+                volatile: false,
+            });
             off += 2;
         }
         if off < size {
-            let d_addr = if off == 0 {
-                dst_ptr
-            } else {
-                let t = mfunc.new_vreg();
-                out.push(MInst::Mov { dst: t, src: dst_ptr });
-                out.push(MInst::AluImm { op: AluOp::Add, dst: t, imm: off });
-                t
-            };
-            let db = mfunc.new_vreg();
-            out.push(MInst::Ldm { dst: db, addr: d_addr, volatile: false });
-            out.push(MInst::AluImm { op: AluOp::And, dst: db, imm: 0xFF00 });
-            if val != 0 {
-                out.push(MInst::AluImm { op: AluOp::Or, dst: db, imm: val as u16 });
-            }
-            out.push(MInst::Stm { val: db, addr: d_addr, volatile: false });
+            out.push(MInst::StoreReg {
+                val: wreg,
+                base: dst_ptr,
+                offset: off,
+                is_byte: true,
+                volatile: false,
+            });
         }
         return;
     }

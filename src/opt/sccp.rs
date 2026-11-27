@@ -415,7 +415,9 @@ fn run_inst_combine(func: &mut IrFunc) -> bool {
                         is_bool01.insert(dst);
                     }
                     InstKind::Intrinsic {
-                        kind: crate::frontend::sema::C16Intrinsic::Drw,
+                        kind:
+                            crate::frontend::sema::C16Intrinsic::Drw
+                            | crate::frontend::sema::C16Intrinsic::Rect,
                         ..
                     } => {
                         is_bool01.insert(dst);

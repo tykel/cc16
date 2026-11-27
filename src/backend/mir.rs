@@ -1,5 +1,5 @@
 use crate::frontend::sema::Linkage;
-use crate::ir::{AllocaId, ICmpPred};
+use crate::ir::{AllocaId, ICmpPred, IrType};
 
 pub const REG_RF: u8 = 15;
 pub const NUM_ALLOC_REGS: usize = 15; // R0..=RE (0..=14)
@@ -46,6 +46,31 @@ pub enum SlotRef {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadKind {
+    Word,
+    ByteU,
+    ByteS,
+}
+
+impl LoadKind {
+    pub fn from_ir_type(ty: IrType) -> Self {
+        match ty {
+            IrType::U8 => LoadKind::ByteU,
+            IrType::I8 => LoadKind::ByteS,
+            _ => LoadKind::Word,
+        }
+    }
+
+    pub fn mnemonic(self) -> &'static str {
+        match self {
+            LoadKind::Word => "ldm",
+            LoadKind::ByteU => "ldb",
+            LoadKind::ByteS => "ldbs",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AluOp {
     Add,
     Sub,
@@ -55,6 +80,8 @@ pub enum AluOp {
     Mul,
     Div,
     Rem,
+    DivU,
+    RemU,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +156,40 @@ impl CondCode {
             CondCode::Le => "jle",
         }
     }
+
+    pub fn set_str(self) -> &'static str {
+        match self {
+            CondCode::Z => "setz",
+            CondCode::Nz => "setnz",
+            CondCode::C => "setc",
+            CondCode::Nc => "setnc",
+            CondCode::A => "seta",
+            CondCode::Ae => "setae",
+            CondCode::B => "setb",
+            CondCode::Be => "setbe",
+            CondCode::G => "setg",
+            CondCode::Ge => "setge",
+            CondCode::L => "setl",
+            CondCode::Le => "setle",
+        }
+    }
+
+    pub fn cmov_str(self) -> &'static str {
+        match self {
+            CondCode::Z => "cmovz",
+            CondCode::Nz => "cmovnz",
+            CondCode::C => "cmovc",
+            CondCode::Nc => "cmovnc",
+            CondCode::A => "cmova",
+            CondCode::Ae => "cmovae",
+            CondCode::B => "cmovb",
+            CondCode::Be => "cmovbe",
+            CondCode::G => "cmovg",
+            CondCode::Ge => "cmovge",
+            CondCode::L => "cmovl",
+            CondCode::Le => "cmovle",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -142,10 +203,61 @@ pub enum MInst {
     Ldi { dst: Reg, imm: u16 },
     LdiSym { dst: Reg, sym: String },
     Mov { dst: Reg, src: Reg },
-    Ldm { dst: Reg, addr: Reg, volatile: bool },
-    LdmSym { dst: Reg, sym: String, volatile: bool },
-    Stm { val: Reg, addr: Reg, volatile: bool },
-    StmSym { val: Reg, sym: String, volatile: bool },
+
+    // Chip16 v2.0 Loads & Stores (word + native byte, base+disp, direct symbol, absolute addr, RF frame slot)
+    LoadReg {
+        dst: Reg,
+        base: Reg,
+        offset: u16,
+        kind: LoadKind,
+        volatile: bool,
+    },
+    LoadSym {
+        dst: Reg,
+        sym: String,
+        kind: LoadKind,
+        volatile: bool,
+    },
+    LoadAbs {
+        dst: Reg,
+        addr: u16,
+        kind: LoadKind,
+        volatile: bool,
+    },
+    LoadFrame {
+        dst: Reg,
+        slot: SlotRef,
+        offset: u16,
+        kind: LoadKind,
+        volatile: bool,
+    },
+    StoreReg {
+        val: Reg,
+        base: Reg,
+        offset: u16,
+        is_byte: bool,
+        volatile: bool,
+    },
+    StoreSym {
+        val: Reg,
+        sym: String,
+        is_byte: bool,
+        volatile: bool,
+    },
+    StoreAbs {
+        val: Reg,
+        addr: u16,
+        is_byte: bool,
+        volatile: bool,
+    },
+    StoreFrame {
+        val: Reg,
+        slot: SlotRef,
+        offset: u16,
+        is_byte: bool,
+        volatile: bool,
+    },
+
     Alu3 { op: AluOp, dst: Reg, lhs: Reg, rhs: Reg },
     /// 2-operand destructive immediate ALU (`dst = dst op imm`): `dst` is BOTH use and def!
     AluImm { op: AluOp, dst: Reg, imm: u16 },
@@ -167,7 +279,7 @@ pub enum MInst {
         has_ret: bool,
     },
 
-    // Fused Flag Pseudos (atomic through IRC so spill `ADDI` never clobbers FLAGS!)
+    // Fused Flag Pseudos (atomic through IRC, expanded in frame.rs to cmp/drw/rect + set<cc>)
     CmpSet {
         pred: ICmpPred,
         dst: Reg,
@@ -186,31 +298,48 @@ pub enum MInst {
         y: Reg,
         ptr: Reg,
     },
+    RectSet {
+        dst: Reg,
+        x: Reg,
+        y: Reg,
+        color: Reg,
+    },
 
-    // Chip16 VM intrinsics
+    // Chip16 VM intrinsics (0x immediate + v2.0 Fx register forms)
     Nop,
     Cls,
     Vblnk,
     Bgc(u8),
+    BgcReg(Reg),
     Spr(u16),
+    SprReg { w: Reg, h: Reg },
     Drw { x: Reg, y: Reg, ptr: Reg },
+    Rect { x: Reg, y: Reg, color: Reg },
     Flip(u8, u8),
+    FlipReg(Reg),
     Rnd { dst: Reg, max: u16 },
+    RndReg { dst: Reg, max: Reg },
     Pal(Reg),
     PalSym(String),
     Snd0,
+    Snd0c,
     Snd1(u16),
     Snd2(u16),
     Snd3(u16),
     Snp { freq: Reg, ms: u16 },
+    SnpReg { freq: Reg, ms: Reg },
     Sng { ad: u8, vtsr: u16 },
+    SngReg { ad: Reg, vtsr: Reg },
     Snc(u8),
+    SncReg(Reg),
 
     InlineAsm(String),
 
     // Post-expansion concrete instructions (emitted only in frame.rs / peephole.rs)
     Cmp { lhs: Reg, rhs: Reg },
     CmpImm { lhs: Reg, imm: u16 },
+    SetCond { cond: CondCode, dst: Reg },
+    Cmov { cond: CondCode, dst: Reg, src: Reg },
     JmpCond { cond: CondCode, label: String },
     JmpEq { lhs: Reg, rhs: Reg, label: String },
     JmpLabel(String),
@@ -241,6 +370,13 @@ pub enum MTerm {
         x: Reg,
         y: Reg,
         ptr: Reg,
+        hit_bb: usize,
+        miss_bb: usize,
+    },
+    RectBr {
+        x: Reg,
+        y: Reg,
+        color: Reg,
         hit_bb: usize,
         miss_bb: usize,
     },
@@ -327,7 +463,9 @@ impl MInst {
         match self {
             MInst::Ldi { .. }
             | MInst::LdiSym { .. }
-            | MInst::LdmSym { .. }
+            | MInst::LoadSym { .. }
+            | MInst::LoadAbs { .. }
+            | MInst::LoadFrame { .. }
             | MInst::FrameAddr { .. }
             | MInst::Push(_)
             | MInst::Pop(_)
@@ -342,21 +480,29 @@ impl MInst {
             | MInst::Rnd { .. }
             | MInst::PalSym(_)
             | MInst::Snd0
+            | MInst::Snd0c
             | MInst::Snd1(_)
             | MInst::Snd2(_)
             | MInst::Snd3(_)
             | MInst::Sng { .. }
             | MInst::Snc(_)
             | MInst::InlineAsm(_)
+            | MInst::SetCond { .. }
             | MInst::JmpCond { .. }
             | MInst::JmpLabel(_)
             | MInst::LocalLabel(_)
             | MInst::Ret => {}
             MInst::Mov { src, .. }
-            | MInst::Ldm { addr: src, .. }
-            | MInst::StmSym { val: src, .. }
+            | MInst::LoadReg { base: src, .. }
+            | MInst::StoreSym { val: src, .. }
+            | MInst::StoreAbs { val: src, .. }
+            | MInst::StoreFrame { val: src, .. }
             | MInst::Not { src, .. }
             | MInst::Neg { src, .. }
+            | MInst::BgcReg(src)
+            | MInst::FlipReg(src)
+            | MInst::RndReg { max: src, .. }
+            | MInst::SncReg(src)
             | MInst::Pal(src)
             | MInst::Snp { freq: src, .. }
             | MInst::CmpImm { lhs: src, .. }
@@ -366,12 +512,19 @@ impl MInst {
                 out.push(*dst);
                 out.push(*count);
             }
-            MInst::Stm { val, addr, .. }
-            | MInst::Alu3 { lhs: val, rhs: addr, .. }
-            | MInst::Cmp { lhs: val, rhs: addr }
-            | MInst::JmpEq { lhs: val, rhs: addr, .. } => {
-                out.push(*val);
-                out.push(*addr);
+            MInst::Cmov { dst, src, .. } => {
+                out.push(*dst);
+                out.push(*src);
+            }
+            MInst::StoreReg { val: a, base: b, .. }
+            | MInst::Alu3 { lhs: a, rhs: b, .. }
+            | MInst::SprReg { w: a, h: b }
+            | MInst::SnpReg { freq: a, ms: b }
+            | MInst::SngReg { ad: a, vtsr: b }
+            | MInst::Cmp { lhs: a, rhs: b }
+            | MInst::JmpEq { lhs: a, rhs: b, .. } => {
+                out.push(*a);
+                out.push(*b);
             }
             MInst::CmpSet { lhs, rhs, .. } => {
                 out.push(*lhs);
@@ -382,6 +535,11 @@ impl MInst {
                 out.push(*x);
                 out.push(*y);
                 out.push(*ptr);
+            }
+            MInst::Rect { x, y, color } | MInst::RectSet { x, y, color, .. } => {
+                out.push(*x);
+                out.push(*y);
+                out.push(*color);
             }
             MInst::Call {
                 target, arg_regs, ..
@@ -401,8 +559,10 @@ impl MInst {
             MInst::Ldi { dst, .. }
             | MInst::LdiSym { dst, .. }
             | MInst::Mov { dst, .. }
-            | MInst::Ldm { dst, .. }
-            | MInst::LdmSym { dst, .. }
+            | MInst::LoadReg { dst, .. }
+            | MInst::LoadSym { dst, .. }
+            | MInst::LoadAbs { dst, .. }
+            | MInst::LoadFrame { dst, .. }
             | MInst::Alu3 { dst, .. }
             | MInst::AluImm { dst, .. }
             | MInst::ShiftImm { dst, .. }
@@ -413,7 +573,11 @@ impl MInst {
             | MInst::CmpSet { dst, .. }
             | MInst::CmpImmSet { dst, .. }
             | MInst::DrwSet { dst, .. }
-            | MInst::Rnd { dst, .. } => out.push(*dst),
+            | MInst::RectSet { dst, .. }
+            | MInst::Rnd { dst, .. }
+            | MInst::RndReg { dst, .. }
+            | MInst::SetCond { dst, .. }
+            | MInst::Cmov { dst, .. } => out.push(*dst),
             MInst::Call { has_ret, .. } => {
                 if *has_ret {
                     out.push(Reg::Phys(0));
@@ -436,10 +600,16 @@ impl MInst {
     pub fn remap_uses(&mut self, mut f: impl FnMut(Reg) -> Reg) {
         match self {
             MInst::Mov { src, .. }
-            | MInst::Ldm { addr: src, .. }
-            | MInst::StmSym { val: src, .. }
+            | MInst::LoadReg { base: src, .. }
+            | MInst::StoreSym { val: src, .. }
+            | MInst::StoreAbs { val: src, .. }
+            | MInst::StoreFrame { val: src, .. }
             | MInst::Not { src, .. }
             | MInst::Neg { src, .. }
+            | MInst::BgcReg(src)
+            | MInst::FlipReg(src)
+            | MInst::RndReg { max: src, .. }
+            | MInst::SncReg(src)
             | MInst::Pal(src)
             | MInst::Snp { freq: src, .. }
             | MInst::CmpImm { lhs: src, .. }
@@ -449,12 +619,19 @@ impl MInst {
                 *dst = f(*dst);
                 *count = f(*count);
             }
-            MInst::Stm { val, addr, .. }
-            | MInst::Alu3 { lhs: val, rhs: addr, .. }
-            | MInst::Cmp { lhs: val, rhs: addr }
-            | MInst::JmpEq { lhs: val, rhs: addr, .. } => {
-                *val = f(*val);
-                *addr = f(*addr);
+            MInst::Cmov { dst, src, .. } => {
+                *dst = f(*dst);
+                *src = f(*src);
+            }
+            MInst::StoreReg { val: a, base: b, .. }
+            | MInst::Alu3 { lhs: a, rhs: b, .. }
+            | MInst::SprReg { w: a, h: b }
+            | MInst::SnpReg { freq: a, ms: b }
+            | MInst::SngReg { ad: a, vtsr: b }
+            | MInst::Cmp { lhs: a, rhs: b }
+            | MInst::JmpEq { lhs: a, rhs: b, .. } => {
+                *a = f(*a);
+                *b = f(*b);
             }
             MInst::CmpSet { lhs, rhs, .. } => {
                 *lhs = f(*lhs);
@@ -465,6 +642,11 @@ impl MInst {
                 *x = f(*x);
                 *y = f(*y);
                 *ptr = f(*ptr);
+            }
+            MInst::Rect { x, y, color } | MInst::RectSet { x, y, color, .. } => {
+                *x = f(*x);
+                *y = f(*y);
+                *color = f(*color);
             }
             MInst::Call {
                 target: MCallTarget::Indirect(r),
@@ -479,8 +661,10 @@ impl MInst {
             MInst::Ldi { dst, .. }
             | MInst::LdiSym { dst, .. }
             | MInst::Mov { dst, .. }
-            | MInst::Ldm { dst, .. }
-            | MInst::LdmSym { dst, .. }
+            | MInst::LoadReg { dst, .. }
+            | MInst::LoadSym { dst, .. }
+            | MInst::LoadAbs { dst, .. }
+            | MInst::LoadFrame { dst, .. }
             | MInst::Alu3 { dst, .. }
             | MInst::AluImm { dst, .. }
             | MInst::ShiftImm { dst, .. }
@@ -491,7 +675,11 @@ impl MInst {
             | MInst::CmpSet { dst, .. }
             | MInst::CmpImmSet { dst, .. }
             | MInst::DrwSet { dst, .. }
-            | MInst::Rnd { dst, .. } => *dst = f(*dst),
+            | MInst::RectSet { dst, .. }
+            | MInst::Rnd { dst, .. }
+            | MInst::RndReg { dst, .. }
+            | MInst::SetCond { dst, .. }
+            | MInst::Cmov { dst, .. } => *dst = f(*dst),
             _ => {}
         }
     }
@@ -514,6 +702,9 @@ impl MTerm {
                 }
             }
             MTerm::DrwBr {
+                hit_bb, miss_bb, ..
+            }
+            | MTerm::RectBr {
                 hit_bb, miss_bb, ..
             } => {
                 if hit_bb == miss_bb {
@@ -551,6 +742,11 @@ impl MTerm {
                 out.push(*y);
                 out.push(*ptr);
             }
+            MTerm::RectBr { x, y, color, .. } => {
+                out.push(*x);
+                out.push(*y);
+                out.push(*color);
+            }
             MTerm::JumpTableBr { val, .. } => out.push(*val),
             MTerm::Ret { has_val: true } => out.push(Reg::Phys(0)),
             _ => {}
@@ -575,6 +771,11 @@ impl MTerm {
                 *x = f(*x);
                 *y = f(*y);
                 *ptr = f(*ptr);
+            }
+            MTerm::RectBr { x, y, color, .. } => {
+                *x = f(*x);
+                *y = f(*y);
+                *color = f(*color);
             }
             MTerm::JumpTableBr {
                 val, tmp1, tmp2, ..

@@ -41,24 +41,24 @@
 #include <string.h>
 
 /* -------------------------------------------------------------------------
- * Palette (Chip16 BGR byte order: B, G, R)
+ * Palette (Chip16 v2.0 canonical RGB byte order: R, G, B)
  * ------------------------------------------------------------------------- */
 static const uint8_t game_palette[48] = {
-    /*  0: Sky Zenith (#2C7AD6)     */ 0xD6, 0x7A, 0x2C,
-    /*  1: Charcoal Scorch (#18141E)*/ 0x1E, 0x14, 0x18,
-    /*  2: Dark Rock (#3E4054)      */ 0x54, 0x40, 0x3E,
-    /*  3: Mid Stone (#5D6178)      */ 0x78, 0x61, 0x5D,
-    /*  4: Dark Earth (#5C341E)     */ 0x1E, 0x34, 0x5C,
-    /*  5: Rich Soil (#8C532B)      */ 0x2B, 0x53, 0x8C,
-    /*  6: Warm Ochre (#BA773E)     */ 0x3E, 0x77, 0xBA,
-    /*  7: Deep Grass (#2A8234)     */ 0x34, 0x82, 0x2A,
-    /*  8: Lush Grass (#5CE046)     */ 0x46, 0xE0, 0x5C,
-    /*  9: Horizon Mist (#78BEFA)   */ 0xFA, 0xBE, 0x78,
-    /* 10: Deep Water/Mtn (#1E5CA8) */ 0xA8, 0x5C, 0x1E,
-    /* 11: Wave Cyan (#2CB4E8)      */ 0xE8, 0xB4, 0x2C,
-    /* 12: Blast Red (#E83B2E)      */ 0x2E, 0x3B, 0xE8,
-    /* 13: Fire Orange (#FF8C24)    */ 0x24, 0x8C, 0xFF,
-    /* 14: Bright Yellow (#FFE84A)  */ 0x4A, 0xE8, 0xFF,
+    /*  0: Sky Zenith (#2C7AD6)     */ 0x2C, 0x7A, 0xD6,
+    /*  1: Charcoal Scorch (#18141E)*/ 0x18, 0x14, 0x1E,
+    /*  2: Dark Rock (#3E4054)      */ 0x3E, 0x40, 0x54,
+    /*  3: Mid Stone (#5D6178)      */ 0x5D, 0x61, 0x78,
+    /*  4: Dark Earth (#5C341E)     */ 0x5C, 0x34, 0x1E,
+    /*  5: Rich Soil (#8C532B)      */ 0x8C, 0x53, 0x2B,
+    /*  6: Warm Ochre (#BA773E)     */ 0xBA, 0x77, 0x3E,
+    /*  7: Deep Grass (#2A8234)     */ 0x2A, 0x82, 0x34,
+    /*  8: Lush Grass (#5CE046)     */ 0x5C, 0xE0, 0x46,
+    /*  9: Horizon Mist (#78BEFA)   */ 0x78, 0xBE, 0xFA,
+    /* 10: Deep Water/Mtn (#1E5CA8) */ 0x1E, 0x5C, 0xA8,
+    /* 11: Wave Cyan (#2CB4E8)      */ 0x2C, 0xB4, 0xE8,
+    /* 12: Blast Red (#E83B2E)      */ 0xE8, 0x3B, 0x2E,
+    /* 13: Fire Orange (#FF8C24)    */ 0xFF, 0x8C, 0x24,
+    /* 14: Bright Yellow (#FFE84A)  */ 0xFF, 0xE8, 0x4A,
     /* 15: Pure White (#FFFFFF)     */ 0xFF, 0xFF, 0xFF,
 };
 

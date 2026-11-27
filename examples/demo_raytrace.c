@@ -35,7 +35,7 @@
 #include <stdint.h>
 
 /* -------------------------------------------------------------------------
- * 16-Level Linear Grayscale Palette (Chip16 BGR byte order)
+ * 16-Level Linear Grayscale Palette (Chip16 v2.0 canonical RGB byte order)
  *
  * Index 0 is pure black (#000000) displayed via BGC(0) whenever a foreground
  * pixel nibble is 0 (transparent). Indices 1..15 span #111111..#FFFFFF.

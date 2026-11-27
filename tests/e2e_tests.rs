@@ -348,6 +348,106 @@ int main(void) {
 }
 
 #[test]
+fn e2e_v2_rect_runtime_intrinsics_and_audio() {
+    let src = r#"
+#include <chip16.h>
+static volatile uint16_t vw = 3;
+static volatile uint16_t vh = 4;
+static volatile uint16_t vcol = 6;
+static volatile uint16_t vbg = 9;
+static volatile uint16_t vch = 2;
+static volatile uint16_t vms = 180;
+static volatile uint16_t vad = 0x34;
+static volatile uint16_t vvtsr = 0xe173;
+static volatile uint16_t vfh = 1;
+static volatile uint16_t vfv = 1;
+
+int main(void) {
+    c16_cls();
+    c16_bgc(vbg);
+    c16_spr(vw, vh);         /* 6px x 4px */
+    c16_flip(vfh, vfv);      /* hflip=1, vflip=1 */
+
+    bool r1 = c16_rect(20, 30, vcol); /* no overlap -> 0 */
+    bool r2 = c16_rect(22, 31, 12);   /* overlap -> 1 */
+    bool r3 = c16_rect(20, 30, 0);    /* erase FG to 0, still overlaps -> 1 */
+    bool r4 = c16_rect(20, 30, 5);    /* now clean at (20,30)..(25,33) -> wait (22..25,31..33) was erased! -> 0 */
+
+    /* Audio: start ch0, switch to runtime ch2, play & configure, then snd0c stops ch2 only */
+    c16_snc(0);
+    c16_snd2(90);
+    c16_snc(vch);
+    c16_sng(vad, vvtsr);
+    c16_snp(660, vms);
+    c16_snd0c();
+
+    uint16_t rv = c16_rnd(vw + 5);
+    if (rv > 8u) return 999;
+
+    return (r1 ? 1 : 0) + (r2 ? 10 : 0) + (r3 ? 100 : 0) + (r4 ? 1000 : 0);
+}
+"#;
+    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+        let vm = build_and_run(&[("main.c", src)], opt);
+        assert_eq!(vm.r[0], 110, "rect collision mismatch at {:?}", opt);
+        assert_eq!(vm.bgc, 9);
+        assert_eq!(vm.sw, 3);
+        assert_eq!(vm.sh, 4);
+        assert!(vm.hflip && vm.vflip);
+        // (20, 30) should be 5 (drawn by r4); (26, 31) should be 12 (from r2, outside r3/r4)
+        assert_eq!(vm.fg[30 * 320 + 20], 5);
+        assert_eq!(vm.fg[31 * 320 + 26], 12);
+        // ch0 still playing 1000Hz, ch2 stopped by snd0c with sng/snp recorded
+        assert_eq!(vm.snd_channel, 2);
+        assert!(vm.snd_playing[0]);
+        assert_eq!(vm.snd_freq[0], 1000);
+        assert!(!vm.snd_playing[2]);
+        assert_eq!(vm.snd_freq[2], 660);
+        assert_eq!(vm.snd_dur[2], 180);
+        assert_eq!(vm.snd_ad[2], 0x34);
+        assert_eq!(vm.snd_vtsr[2], 0xe173);
+    }
+}
+
+#[test]
+fn e2e_v2_mmio_ports_and_cmov_setcc() {
+    let src = r#"
+#include <chip16.h>
+static int min_i(int a, int b) { return (a < b) ? a : b; }
+static int max_i(int a, int b) { return (a > b) ? a : b; }
+int main(void) {
+    /* Simulate VBLANK-latched MMIO values by writing directly to 0xFFF0..0xFFFD */
+    *(volatile uint16_t *)0xFFF0u = C16_BTN_UP | C16_BTN_A;
+    *(volatile uint16_t *)0xFFF2u = C16_BTN_START;
+    *(volatile uint8_t  *)0xFFF4u = 0x04u; /* HID 'A' */
+    *(volatile uint8_t  *)0xFFF5u = 0x05u; /* HID 'B' */
+    *(volatile uint8_t  *)0xFFF6u = 0x2Cu; /* HID Space */
+    *(volatile uint8_t  *)0xFFF7u = C16_MOD_SHIFT | C16_MOD_META;
+    *(volatile uint16_t *)0xFFF8u = 319u;
+    *(volatile uint16_t *)0xFFFAu = 239u;
+    *(volatile uint8_t  *)0xFFFCu = C16_MOUSE_LEFT | C16_MOUSE_MIDDLE;
+    *(volatile int8_t   *)0xFFFDu = -3;
+
+    if (c16_pad1() != (C16_BTN_UP | C16_BTN_A)) return 1;
+    if (c16_pad2() != C16_BTN_START) return 2;
+    if (c16_key() != 0x04u || c16_key0() != 0x04u) return 3;
+    if (c16_key1() != 0x05u || c16_key2() != 0x2Cu) return 4;
+    if (c16_key_slot(0) != 0x04u || c16_key_slot(2) != 0x2Cu || c16_key_slot(3) != 0u) return 5;
+    if (c16_key_mods() != (C16_MOD_SHIFT | C16_MOD_META)) return 6;
+    if (c16_mouse_x() != 319u || c16_mouse_y() != 239u) return 7;
+    if (c16_mouse_buttons() != (C16_MOUSE_LEFT | C16_MOUSE_MIDDLE)) return 8;
+    if (c16_mouse_wheel() != -3) return 9;
+
+    int mn = min_i((int)c16_mouse_wheel(), (int)c16_mouse_y());
+    int mx = max_i((int)c16_mouse_wheel(), (int)c16_mouse_x());
+    int eq = (mn == -3) + (mx == 319);
+    return (uint16_t)(eq * 100 + mx + mn); /* 200 + 319 - 3 = 516 */
+}
+"#;
+    assert_return_all_opts(src, 516);
+}
+
+#[test]
 fn e2e_examples_compile_and_link_all_opt_levels() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for ex in ["hello_sprite.c", "pong.c"] {

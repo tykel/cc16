@@ -116,7 +116,7 @@ static const uint8_t world_map[256] = {
 };
 
 /* -------------------------------------------------------------------------
- * Dynamic Torchlight / Neon Palette (3 Themes, Chip16 BGR byte order)
+ * Dynamic Torchlight / Neon Palette (3 Themes, Chip16 v2.0 canonical RGB order)
  *
  * Palette slots:
  *   0      : Void / transparent in FG
@@ -137,9 +137,9 @@ static inline uint8_t clamp_u8(int16_t v) {
 
 static inline void set_pal_rgb(uint8_t idx, int16_t r, int16_t g, int16_t b) {
     uint16_t off = (uint16_t)idx * 3u;
-    pal_buf[off + 0u] = clamp_u8(b);
+    pal_buf[off + 0u] = clamp_u8(r);
     pal_buf[off + 1u] = clamp_u8(g);
-    pal_buf[off + 2u] = clamp_u8(r);
+    pal_buf[off + 2u] = clamp_u8(b);
 }
 
 /* Base RGB values for 3 themes (16 entries x 3 bytes R,G,B) */

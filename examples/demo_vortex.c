@@ -188,7 +188,7 @@ static void bake_layers(void) {
 
 /* -------------------------------------------------------------------------
  * Dynamic 24-bit Jewel-Tone Cosine Palette Synthesizer (5 Themes + Beat Pulse)
- * NOTE: Chip16 / mash16 PAL memory format is 16 entries x 3 bytes in B, G, R!
+ * NOTE: Chip16 v2.0 PAL memory format is 16 entries x 3 bytes in R, G, B!
  * ------------------------------------------------------------------------- */
 
 static uint8_t pal_buf[48];
@@ -201,9 +201,9 @@ static inline uint8_t clamp_u8(int16_t v) {
 
 static inline void set_pal_rgb(uint8_t idx, int16_t r, int16_t g, int16_t b) {
     uint16_t off = (uint16_t)idx * 3u;
-    pal_buf[off + 0u] = clamp_u8(b);
+    pal_buf[off + 0u] = clamp_u8(r);
     pal_buf[off + 1u] = clamp_u8(g);
-    pal_buf[off + 2u] = clamp_u8(r);
+    pal_buf[off + 2u] = clamp_u8(b);
 }
 
 typedef struct {

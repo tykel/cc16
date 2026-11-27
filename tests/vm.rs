@@ -1,4 +1,4 @@
-//! Compact spec-derived Chip16 VM oracle for end-to-end compiler verification.
+//! Compact spec-derived Chip16 v2.0 VM oracle for end-to-end compiler verification.
 //! Strictly follows `chip16.wiki/Machine-Specification.md` and `Instructions.md`.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +9,7 @@ pub struct Flags {
     pub n: bool,
 }
 
+#[allow(dead_code)]
 pub struct Chip16Vm {
     pub r: [u16; 16],
     pub pc: u16,
@@ -22,11 +23,17 @@ pub struct Chip16Vm {
     pub hflip: bool,
     pub vflip: bool,
     pub snd_channel: u8,
-    pub palette: [[u8; 3]; 16], // RGB per color index (loaded from Chip16 BGR memory)
+    pub snd_playing: [bool; 4],
+    pub snd_freq: [u16; 4],
+    pub snd_dur: [u16; 4],
+    pub snd_ad: [u8; 4],
+    pub snd_vtsr: [u16; 4],
+    pub palette: [[u8; 3]; 16], // Canonical RGB per color index
     pub vblnk_hit: bool,
     rng_state: u32,
 }
 
+#[allow(dead_code)]
 impl Chip16Vm {
     pub fn from_c16(rom: &[u8]) -> Result<Self, String> {
         let mut mem = vec![0u8; 65536];
@@ -55,6 +62,11 @@ impl Chip16Vm {
             hflip: false,
             vflip: false,
             snd_channel: 0,
+            snd_playing: [false; 4],
+            snd_freq: [0; 4],
+            snd_dur: [0; 4],
+            snd_ad: [0; 4],
+            snd_vtsr: [0; 4],
             palette: [
                 [0x00, 0x00, 0x00], [0x00, 0x00, 0x00], [0x88, 0x88, 0x88], [0xBF, 0x39, 0x32],
                 [0xDE, 0x7A, 0xAE], [0x4C, 0x3D, 0x21], [0x90, 0x5F, 0x25], [0xE4, 0x94, 0x52],
@@ -66,7 +78,6 @@ impl Chip16Vm {
         })
     }
 
-    #[allow(dead_code)]
     pub fn run_until_vblnk(&mut self, max_steps: usize) -> Result<usize, String> {
         self.vblnk_hit = false;
         for step in 0..max_steps {
@@ -81,31 +92,36 @@ impl Chip16Vm {
         ))
     }
 
-    fn load_pal_bgr(&mut self, addr: u16) {
+    fn load_pal_rgb(&mut self, addr: u16) {
         let base = addr as usize;
         for i in 0..16 {
-            let b = self.mem[(base + i * 3) & 0xffff];
+            let r = self.mem[(base + i * 3) & 0xffff];
             let g = self.mem[(base + i * 3 + 1) & 0xffff];
-            let r = self.mem[(base + i * 3 + 2) & 0xffff];
+            let b = self.mem[(base + i * 3 + 2) & 0xffff];
             self.palette[i] = [r, g, b];
         }
     }
 
+    pub fn read_u8(&self, addr: u16) -> u8 {
+        self.mem[addr as usize]
+    }
+
+    pub fn write_u8(&mut self, addr: u16, val: u8) {
+        self.mem[addr as usize] = val;
+    }
+
     pub fn read_u16(&self, addr: u16) -> u16 {
-        let a = addr as usize;
-        assert!(a + 1 < 65536, "Chip16 16-bit read out of bounds at 0x{:04x}", addr);
-        u16::from_le_bytes([self.mem[a], self.mem[a + 1]])
+        let lo = self.mem[addr as usize];
+        let hi = self.mem[addr.wrapping_add(1) as usize];
+        u16::from_le_bytes([lo, hi])
     }
 
     pub fn write_u16(&mut self, addr: u16, val: u16) {
-        let a = addr as usize;
-        assert!(a + 1 < 65536, "Chip16 16-bit write out of bounds at 0x{:04x}", addr);
         let le = val.to_le_bytes();
-        self.mem[a] = le[0];
-        self.mem[a + 1] = le[1];
+        self.mem[addr as usize] = le[0];
+        self.mem[addr.wrapping_add(1) as usize] = le[1];
     }
 
-    #[allow(dead_code)]
     pub fn read_cstr(&self, addr: u16) -> String {
         let mut out = Vec::new();
         let mut a = addr as usize;
@@ -117,7 +133,6 @@ impl Chip16Vm {
     }
 
     /// Runs until a self-loop halt (`jmp .halt`, i.e., `pc` unchanged) or `max_steps`.
-    #[allow(dead_code)]
     pub fn run_until_halt(&mut self, max_steps: usize) -> Result<usize, String> {
         for step in 0..max_steps {
             let old_pc = self.pc;
@@ -162,7 +177,7 @@ impl Chip16Vm {
     fn do_add(&mut self, x: u16, y: u16) -> u16 {
         let sum32 = (x as u32) + (y as u32);
         let res = sum32 as u16;
-        self.flags.c = (sum32 & 0x10000) != 0;
+        self.flags.c = sum32 > 0xFFFF;
         let sx = x as i16;
         let sy = y as i16;
         let sr = res as i16;
@@ -171,10 +186,20 @@ impl Chip16Vm {
         res
     }
 
+    fn do_adc(&mut self, x: u16, y: u16) -> u16 {
+        let cin = self.flags.c as u32;
+        let sum32 = (x as u32) + (y as u32) + cin;
+        let res = sum32 as u16;
+        self.flags.c = sum32 > 0xFFFF;
+        let ssum = (x as i16 as i32) + (y as i16 as i32) + (cin as i32);
+        self.flags.o = !(-32768..=32767).contains(&ssum);
+        self.set_zn(res);
+        res
+    }
+
     fn do_sub(&mut self, x: u16, y: u16) -> u16 {
-        let diff32 = (x as u32).wrapping_sub(y as u32);
-        let res = diff32 as u16;
-        self.flags.c = (diff32 & 0x10000) != 0;
+        let res = x.wrapping_sub(y);
+        self.flags.c = x < y;
         let sx = x as i16;
         let sy = y as i16;
         let sr = res as i16;
@@ -183,12 +208,42 @@ impl Chip16Vm {
         res
     }
 
+    fn do_sbb(&mut self, x: u16, y: u16) -> u16 {
+        let cin = self.flags.c as u32;
+        let res = x.wrapping_sub(y).wrapping_sub(cin as u16);
+        self.flags.c = (x as u32) < (y as u32) + cin;
+        let sdiff = (x as i16 as i32) - (y as i16 as i32) - (cin as i32);
+        self.flags.o = !(-32768..=32767).contains(&sdiff);
+        self.set_zn(res);
+        res
+    }
+
     fn do_mul(&mut self, x: u16, y: u16) -> u16 {
         let res32 = (x as i16 as i32) * (y as i16 as i32);
         let res = res32 as u16;
-        self.flags.c = ((res32 as u32) & 0xffff0000 != 0) != ((res & 0x8000) != 0);
+        self.flags.c = !(-32768..=32767).contains(&res32);
         self.set_zn(res);
         res
+    }
+
+    fn do_muls(&mut self, x: u16, y: u16) -> (u16, u16) {
+        let p = (x as i16 as i32) * (y as i16 as i32);
+        let lo = p as u16;
+        let hi = (p >> 16) as u16;
+        self.flags.c = !(-32768..=32767).contains(&p);
+        self.flags.z = p == 0;
+        self.flags.n = (hi & 0x8000) != 0;
+        (hi, lo)
+    }
+
+    fn do_mulu(&mut self, x: u16, y: u16) -> (u16, u16) {
+        let p = (x as u32) * (y as u32);
+        let lo = p as u16;
+        let hi = (p >> 16) as u16;
+        self.flags.c = hi != 0;
+        self.flags.z = p == 0;
+        self.flags.n = (hi & 0x8000) != 0;
+        (hi, lo)
     }
 
     fn do_div(&mut self, x: u16, y: u16) -> Result<u16, String> {
@@ -199,6 +254,17 @@ impl Chip16Vm {
         }
         let q = sx.wrapping_div(sy) as u16;
         let r = sx.wrapping_rem(sy);
+        self.flags.c = r != 0;
+        self.set_zn(q);
+        Ok(q)
+    }
+
+    fn do_divu(&mut self, x: u16, y: u16) -> Result<u16, String> {
+        if y == 0 {
+            return Err("unsigned division by zero".to_string());
+        }
+        let q = x / y;
+        let r = x % y;
         self.flags.c = r != 0;
         self.set_zn(q);
         Ok(q)
@@ -226,12 +292,55 @@ impl Chip16Vm {
         Ok(r)
     }
 
+    fn do_remu(&mut self, x: u16, y: u16) -> Result<u16, String> {
+        if y == 0 {
+            return Err("unsigned remainder by zero".to_string());
+        }
+        let r = x % y;
+        self.set_zn(r);
+        Ok(r)
+    }
+
+    fn do_divrs(&mut self, x: u16, y: u16) -> Result<(u16, u16), String> {
+        let sx = x as i16;
+        let sy = y as i16;
+        if sy == 0 {
+            return Err("division by zero".to_string());
+        }
+        let q = sx.wrapping_div(sy) as u16;
+        let r = sx.wrapping_rem(sy) as u16;
+        self.flags.c = r != 0;
+        self.set_zn(q);
+        Ok((q, r))
+    }
+
+    fn do_divru(&mut self, x: u16, y: u16) -> Result<(u16, u16), String> {
+        if y == 0 {
+            return Err("unsigned division by zero".to_string());
+        }
+        let q = x / y;
+        let r = x % y;
+        self.flags.c = r != 0;
+        self.set_zn(q);
+        Ok((q, r))
+    }
+
+    fn do_rnd(&mut self, max_val: u16) -> u16 {
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(1664525)
+            .wrapping_add(1013904223);
+        let v = (self.rng_state >> 16) as u32;
+        let max = (max_val as u32) + 1;
+        (v % max) as u16
+    }
+
     fn do_drw(&mut self, x: i16, y: i16, addr: u16) {
         let w = self.sw as i32;
         let h = self.sh as i32;
         let x = x as i32;
         let y = y as i32;
-        if x > 319 || y > 239 || w == 0 || h == 0 || y + h < 0 || x + w * 2 < 0 {
+        if x > 319 || y > 239 || w == 0 || h == 0 || y + h <= 0 || x + w * 2 <= 0 {
             self.flags.c = false;
             return;
         }
@@ -271,6 +380,34 @@ impl Chip16Vm {
         self.flags.c = hit;
     }
 
+    fn do_rect(&mut self, x: i16, y: i16, color: u8) {
+        let w_px = (self.sw as i32) * 2;
+        let h = self.sh as i32;
+        let x = x as i32;
+        let y = y as i32;
+        let c = color & 0x0f;
+        if x > 319 || y > 239 || w_px == 0 || h == 0 || y + h <= 0 || x + w_px <= 0 {
+            self.flags.c = false;
+            return;
+        }
+        let x0 = x.max(0);
+        let x1 = (x + w_px).min(320);
+        let y0 = y.max(0);
+        let y1 = (y + h).min(240);
+        let mut hit = false;
+        for sy in y0..y1 {
+            let row_base = (sy * 320) as usize;
+            for sx in x0..x1 {
+                let idx = row_base + (sx as usize);
+                if self.fg[idx] != 0 {
+                    hit = true;
+                }
+                self.fg[idx] = c;
+            }
+        }
+        self.flags.c = hit;
+    }
+
     pub fn step(&mut self) -> Result<(), String> {
         let a = self.pc as usize;
         let op = self.mem[a];
@@ -281,10 +418,12 @@ impl Chip16Vm {
         let x = (yx & 0x0f) as usize;
         let y = (yx >> 4) as usize;
         let z = (ll & 0x0f) as usize;
+        let z_hi = (ll >> 4) as usize;
 
         self.pc = self.pc.wrapping_add(4);
 
         match op {
+            // 0x Misc / Video / Audio
             0x00 => {} // NOP
             0x01 => {
                 self.fg.fill(0);
@@ -292,7 +431,7 @@ impl Chip16Vm {
             }
             0x02 => {
                 self.vblnk_hit = true;
-            } // VBLNK
+            }
             0x03 => self.bgc = ll & 0x0f,
             0x04 => {
                 self.sw = ll;
@@ -300,17 +439,43 @@ impl Chip16Vm {
             }
             0x05 => self.do_drw(self.r[x] as i16, self.r[y] as i16, imm),
             0x06 => self.do_drw(self.r[x] as i16, self.r[y] as i16, self.r[z]),
-            0x07 => {
-                self.rng_state = self.rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                let v = (self.rng_state >> 16) as u32;
-                let max = (imm as u32) + 1;
-                self.r[x] = (v % max) as u16;
-            }
+            0x07 => self.r[x] = self.do_rnd(imm),
             0x08 => {
                 self.hflip = (hh & 2) != 0;
                 self.vflip = (hh & 1) != 0;
             }
-            0x09..=0x0E => {} // audio
+            0x09 => {
+                self.snd_playing = [false; 4];
+            }
+            0x0A => {
+                let ch = self.snd_channel as usize;
+                self.snd_playing[ch] = true;
+                self.snd_freq[ch] = 500;
+                self.snd_dur[ch] = imm;
+            }
+            0x0B => {
+                let ch = self.snd_channel as usize;
+                self.snd_playing[ch] = true;
+                self.snd_freq[ch] = 1000;
+                self.snd_dur[ch] = imm;
+            }
+            0x0C => {
+                let ch = self.snd_channel as usize;
+                self.snd_playing[ch] = true;
+                self.snd_freq[ch] = 1500;
+                self.snd_dur[ch] = imm;
+            }
+            0x0D => {
+                let ch = self.snd_channel as usize;
+                self.snd_playing[ch] = true;
+                self.snd_freq[ch] = self.r[x];
+                self.snd_dur[ch] = imm;
+            }
+            0x0E => {
+                let ch = self.snd_channel as usize;
+                self.snd_ad[ch] = yx;
+                self.snd_vtsr[ch] = imm;
+            }
             0x0F => self.snd_channel = ll & 0x03,
 
             // 1x Jumps & Calls
@@ -353,23 +518,46 @@ impl Chip16Vm {
                 self.pc = self.r[x];
             }
 
-            // 2x Loads
+            // 2x Loads, Moves & Conditionals
             0x20 => self.r[x] = imm,
             0x21 => self.sp = imm,
             0x22 => self.r[x] = self.read_u16(imm),
-            0x23 => self.r[x] = self.read_u16(self.r[y]),
+            0x23 => self.r[x] = self.read_u16(self.r[y].wrapping_add(imm)),
             0x24 => self.r[x] = self.r[y],
+            0x25 => self.r[x] = self.mem[imm as usize] as u16,
+            0x26 => self.r[x] = self.mem[self.r[y].wrapping_add(imm) as usize] as u16,
+            0x27 => self.r[x] = (self.mem[imm as usize] as i8 as i16) as u16,
+            0x28 => self.r[x] = (self.mem[self.r[y].wrapping_add(imm) as usize] as i8 as i16) as u16,
+            0x29 => self.r[x] = if self.test_cond(ll) { 1 } else { 0 },
+            0x2A => {
+                if self.test_cond(ll) {
+                    self.r[x] = self.r[y];
+                }
+            }
+            0x2B => self.r[x] = self.sp,
+            0x2C => self.sp = self.r[x],
+            0x2D => self.r[x] = self.read_u16(self.sp.wrapping_add(imm)),
+            0x2E => self.r[x] = self.mem[self.sp.wrapping_add(imm) as usize] as u16,
+            0x2F => {
+                self.r[x] = (self.mem[self.sp.wrapping_add(imm) as usize] as i8 as i16) as u16
+            }
 
             // 3x Stores
             0x30 => self.write_u16(imm, self.r[x]),
-            0x31 => self.write_u16(self.r[y], self.r[x]),
+            0x31 => self.write_u16(self.r[y].wrapping_add(imm), self.r[x]),
+            0x32 => self.mem[imm as usize] = (self.r[x] & 0xFF) as u8,
+            0x33 => self.mem[self.r[y].wrapping_add(imm) as usize] = (self.r[x] & 0xFF) as u8,
+            0x34 => self.write_u16(self.sp.wrapping_add(imm), self.r[x]),
+            0x35 => self.mem[self.sp.wrapping_add(imm) as usize] = (self.r[x] & 0xFF) as u8,
 
-            // 4x Add
+            // 4x Add / Adc
             0x40 => self.r[x] = self.do_add(self.r[x], imm),
             0x41 => self.r[x] = self.do_add(self.r[x], self.r[y]),
             0x42 => self.r[z] = self.do_add(self.r[x], self.r[y]),
+            0x43 => self.r[x] = self.do_adc(self.r[x], imm),
+            0x44 => self.r[z] = self.do_adc(self.r[x], self.r[y]),
 
-            // 5x Sub / Cmp
+            // 5x Sub / Cmp / Sbb
             0x50 => self.r[x] = self.do_sub(self.r[x], imm),
             0x51 => self.r[x] = self.do_sub(self.r[x], self.r[y]),
             0x52 => self.r[z] = self.do_sub(self.r[x], self.r[y]),
@@ -379,6 +567,8 @@ impl Chip16Vm {
             0x54 => {
                 let _ = self.do_sub(self.r[x], self.r[y]);
             }
+            0x55 => self.r[x] = self.do_sbb(self.r[x], imm),
+            0x56 => self.r[z] = self.do_sbb(self.r[x], self.r[y]),
 
             // 6x And / Tst
             0x60 => {
@@ -430,12 +620,23 @@ impl Chip16Vm {
                 self.set_zn(self.r[z]);
             }
 
-            // 9x Mul
+            // 9x Mul / Muls / Mulu
             0x90 => self.r[x] = self.do_mul(self.r[x], imm),
             0x91 => self.r[x] = self.do_mul(self.r[x], self.r[y]),
             0x92 => self.r[z] = self.do_mul(self.r[x], self.r[y]),
+            0x93 => {
+                let (hi, lo) = self.do_muls(self.r[x], self.r[y]);
+                // Byte 2 = LH: low nibble = H (z), high nibble = L (z_hi); write RL then RH
+                self.r[z_hi] = lo;
+                self.r[z] = hi;
+            }
+            0x94 => {
+                let (hi, lo) = self.do_mulu(self.r[x], self.r[y]);
+                self.r[z_hi] = lo;
+                self.r[z] = hi;
+            }
 
-            // Ax Div / Mod / Rem
+            // Ax Div / Mod / Rem / Divu / Remu / Divrs / Divru
             0xA0 => self.r[x] = self.do_div(self.r[x], imm)?,
             0xA1 => self.r[x] = self.do_div(self.r[x], self.r[y])?,
             0xA2 => self.r[z] = self.do_div(self.r[x], self.r[y])?,
@@ -445,6 +646,21 @@ impl Chip16Vm {
             0xA6 => self.r[x] = self.do_rem(self.r[x], imm)?,
             0xA7 => self.r[x] = self.do_rem(self.r[x], self.r[y])?,
             0xA8 => self.r[z] = self.do_rem(self.r[x], self.r[y])?,
+            0xA9 => self.r[x] = self.do_divu(self.r[x], imm)?,
+            0xAA => self.r[z] = self.do_divu(self.r[x], self.r[y])?,
+            0xAB => self.r[x] = self.do_remu(self.r[x], imm)?,
+            0xAC => self.r[z] = self.do_remu(self.r[x], self.r[y])?,
+            0xAD => {
+                let (q, r) = self.do_divrs(self.r[x], self.r[y])?;
+                // Byte 2 = RQ: low nibble = Q (z), high nibble = R (z_hi); write RR then RQ
+                self.r[z_hi] = r;
+                self.r[z] = q;
+            }
+            0xAE => {
+                let (q, r) = self.do_divru(self.r[x], self.r[y])?;
+                self.r[z_hi] = r;
+                self.r[z] = q;
+            }
 
             // Bx Shifts
             0xB0 => {
@@ -478,7 +694,7 @@ impl Chip16Vm {
                 self.set_zn(self.r[x]);
             }
 
-            // Cx Push / Pop
+            // Cx Stack
             0xC0 => {
                 self.write_u16(self.sp, self.r[x]);
                 self.sp = self.sp.wrapping_add(2);
@@ -509,16 +725,22 @@ impl Chip16Vm {
             }
             0xC5 => {
                 self.sp = self.sp.wrapping_sub(2);
-                let f = self.read_u16(self.sp);
+                let f = self.mem[self.sp as usize];
                 self.flags.c = (f & (1 << 1)) != 0;
                 self.flags.z = (f & (1 << 2)) != 0;
                 self.flags.o = (f & (1 << 6)) != 0;
                 self.flags.n = (f & (1 << 7)) != 0;
             }
+            0xC6 => {
+                let sum32 = (self.sp as u32) + (imm as u32);
+                self.sp = sum32 as u16;
+                self.flags.c = sum32 > 0xFFFF;
+                self.flags.z = self.sp == 0;
+            }
 
-            // Dx Palette (16 entries x 3 bytes B,G,R matching mash16)
-            0xD0 => self.load_pal_bgr(imm),
-            0xD1 => self.load_pal_bgr(self.r[x]),
+            // Dx Palette (16 entries x 3 bytes canonical R, G, B)
+            0xD0 => self.load_pal_rgb(imm),
+            0xD1 => self.load_pal_rgb(self.r[x]),
 
             // Ex Not / Neg
             0xE0 => {
@@ -544,6 +766,34 @@ impl Chip16Vm {
             0xE5 => {
                 self.r[x] = self.r[y].wrapping_neg();
                 self.set_zn(self.r[x]);
+            }
+
+            // Fx Register-Operand Video/Audio/RNG & Clipped Fill
+            0xF0 => {
+                self.sw = (self.r[x] & 0xFF) as u8;
+                self.sh = (self.r[y] & 0xFF) as u8;
+            }
+            0xF1 => self.do_rect(self.r[x] as i16, self.r[y] as i16, (self.r[z] & 0x0f) as u8),
+            0xF2 => self.bgc = (self.r[x] & 0x0f) as u8,
+            0xF3 => {
+                self.hflip = ((self.r[x] >> 1) & 1) != 0;
+                self.vflip = (self.r[x] & 1) != 0;
+            }
+            0xF4 => self.r[x] = self.do_rnd(self.r[y]),
+            0xF5 => self.snd_channel = (self.r[x] & 0x03) as u8,
+            0xF6 => {
+                self.snd_playing[self.snd_channel as usize] = false;
+            }
+            0xF7 => {
+                let ch = self.snd_channel as usize;
+                self.snd_playing[ch] = true;
+                self.snd_freq[ch] = self.r[x];
+                self.snd_dur[ch] = self.r[y];
+            }
+            0xF8 => {
+                let ch = self.snd_channel as usize;
+                self.snd_ad[ch] = (self.r[x] & 0xFF) as u8;
+                self.snd_vtsr[ch] = self.r[y];
             }
 
             _ => {

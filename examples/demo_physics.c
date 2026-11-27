@@ -41,24 +41,24 @@
 #include <stdint.h>
 
 /* -------------------------------------------------------------------------
- * Palette (Chip16 BGR byte order: B, G, R)
+ * Palette (Chip16 v2.0 canonical RGB byte order: R, G, B)
  * ------------------------------------------------------------------------- */
 static const uint8_t lab_palette[48] = {
-    /*  0: Deep Lab Indigo (#101426) */ 0x26, 0x14, 0x10,
-    /*  1: Ink Outline     (#090B14) */ 0x14, 0x0B, 0x09,
-    /*  2: Blueprint Grid  (#1D2748) */ 0x48, 0x27, 0x1D,
-    /*  3: Steel Dark      (#39476B) */ 0x6B, 0x47, 0x39,
-    /*  4: Steel Light     (#7689B3) */ 0xB3, 0x89, 0x76,
-    /*  5: Emerald Deep    (#14854C) */ 0x4C, 0x85, 0x14,
-    /*  6: Slime Lime      (#3BE86B) */ 0x6B, 0xE8, 0x3B,
-    /*  7: Mint Specular   (#B2FFC4) */ 0xC4, 0xFF, 0xB2,
-    /*  8: Crimson Deep    (#9E1B44) */ 0x44, 0x1B, 0x9E,
-    /*  9: Coral Red       (#EB4468) */ 0x68, 0x44, 0xEB,
-    /* 10: Peach Highlight (#FF9DB2) */ 0xB2, 0x9D, 0xFF,
-    /* 11: Cyan Deep       (#177FA8) */ 0xA8, 0x7F, 0x17,
-    /* 12: Neon Cyan       (#3CE0FF) */ 0xFF, 0xE0, 0x3C,
-    /* 13: Amber Deep      (#C96B14) */ 0x14, 0x6B, 0xC9,
-    /* 14: Bright Gold     (#FFD842) */ 0x42, 0xD8, 0xFF,
+    /*  0: Deep Lab Indigo (#101426) */ 0x10, 0x14, 0x26,
+    /*  1: Ink Outline     (#090B14) */ 0x09, 0x0B, 0x14,
+    /*  2: Blueprint Grid  (#1D2748) */ 0x1D, 0x27, 0x48,
+    /*  3: Steel Dark      (#39476B) */ 0x39, 0x47, 0x6B,
+    /*  4: Steel Light     (#7689B3) */ 0x76, 0x89, 0xB3,
+    /*  5: Emerald Deep    (#14854C) */ 0x14, 0x85, 0x4C,
+    /*  6: Slime Lime      (#3BE86B) */ 0x3B, 0xE8, 0x6B,
+    /*  7: Mint Specular   (#B2FFC4) */ 0xB2, 0xFF, 0xC4,
+    /*  8: Crimson Deep    (#9E1B44) */ 0x9E, 0x1B, 0x44,
+    /*  9: Coral Red       (#EB4468) */ 0xEB, 0x44, 0x68,
+    /* 10: Peach Highlight (#FF9DB2) */ 0xFF, 0x9D, 0xB2,
+    /* 11: Cyan Deep       (#177FA8) */ 0x17, 0x7F, 0xA8,
+    /* 12: Neon Cyan       (#3CE0FF) */ 0x3C, 0xE0, 0xFF,
+    /* 13: Amber Deep      (#C96B14) */ 0xC9, 0x6B, 0x14,
+    /* 14: Bright Gold     (#FFD842) */ 0xFF, 0xD8, 0x42,
     /* 15: Pure White      (#FFFFFF) */ 0xFF, 0xFF, 0xFF,
 };
 

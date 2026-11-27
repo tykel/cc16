@@ -208,3 +208,78 @@ int main(void) { return way_too_big[0]; }
     );
 }
 
+#[test]
+fn snapshot_v2_codegen_byte_ops_disp_setcc_cmov_divu_and_mmio() {
+    let sysroot_inc = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("sysroot")
+        .join("include");
+    let pp_cfg = PpConfig {
+        sys_include_dirs: vec![sysroot_inc],
+        ..PpConfig::default()
+    };
+
+    let (asm, _) = compile_str_to_asm(
+        "v2_ops.c",
+        r#"
+#include <chip16.h>
+typedef struct { int16_t x; int16_t y; uint8_t tag; int8_t delta; } Obj;
+int read_fields(Obj *o) {
+    o->tag = 7;
+    return o->x + o->y + (int)o->tag + (int)o->delta;
+}
+int is_lt(int a, int b) { return a < b; }
+int min2(int a, int b) { return (a < b) ? a : b; }
+uint16_t udiv_rem(uint16_t a, uint16_t b) { return (a / b) + (a % 10u); }
+int read_inputs(void) { return (int)c16_key() + (int)c16_mouse_wheel() + (int)c16_mouse_x() + (int)c16_pad1(); }
+void runtime_v2_intrinsics(int w, int h, int c, int ch, int ms) {
+    c16_spr(2, 4);
+    c16_spr(w, h);
+    c16_bgc(3);
+    c16_bgc(c);
+    c16_snc(1);
+    c16_snc(ch);
+    c16_snd0c();
+    c16_snp(440, ms);
+    c16_rect(10, 20, c);
+}
+"#,
+        None,
+        pp_cfg,
+        OptLevel::O2,
+    )
+    .unwrap();
+
+    // Native byte loads & stores + displacement folding
+    assert!(asm.contains("stb "), "expected native stb:\n{}", asm);
+    assert!(asm.contains("ldb "), "expected native ldb:\n{}", asm);
+    assert!(asm.contains("ldbs "), "expected native ldbs:\n{}", asm);
+    assert!(asm.contains(", 0x0002"), "expected folded struct displacement:\n{}", asm);
+    assert!(!asm.contains("0xff00"), "byte store must not emit RMW 0xff00 mask:\n{}", asm);
+
+    // Native set<cc> and cmov<cc>
+    assert!(asm.contains("setl "), "expected native setl:\n{}", asm);
+    assert!(asm.contains("cmov"), "expected native cmov for min2:\n{}", asm);
+
+    // Native divu / remui (no runtime ___udiv16 / ___urem16 calls!)
+    assert!(asm.contains("divu "), "expected native divu:\n{}", asm);
+    assert!(asm.contains("remui "), "expected native remui:\n{}", asm);
+    assert!(!asm.contains("___udiv16"), "should not call ___udiv16:\n{}", asm);
+    assert!(!asm.contains("___urem16"), "should not call ___urem16:\n{}", asm);
+
+    // Direct absolute MMIO loads
+    assert!(asm.contains("ldb ") && asm.contains("0xfff4"), "expected direct ldb 0xfff4:\n{}", asm);
+    assert!(asm.contains("ldbs ") && asm.contains("0xfffd"), "expected direct ldbs 0xfffd:\n{}", asm);
+    assert!(asm.contains("ldm ") && asm.contains("0xfff8"), "expected direct ldm 0xfff8:\n{}", asm);
+    assert!(asm.contains("ldm ") && asm.contains("0xfff0"), "expected direct ldm 0xfff0:\n{}", asm);
+
+    // Constant vs runtime Fx intrinsics
+    assert!(asm.contains("spr 0x0402"), "expected constant spr:\n{}", asm);
+    assert!(asm.contains("spr r"), "expected runtime spr rx, ry:\n{}", asm);
+    assert!(asm.contains("bgc 0x3"), "expected constant bgc:\n{}", asm);
+    assert!(asm.contains("bgc r"), "expected runtime bgc rx:\n{}", asm);
+    assert!(asm.contains("snc 1"), "expected constant snc:\n{}", asm);
+    assert!(asm.contains("snc r"), "expected runtime snc rx:\n{}", asm);
+    assert!(asm.contains("snd0c"), "expected snd0c:\n{}", asm);
+    assert!(asm.contains("rect "), "expected rect:\n{}", asm);
+}
+

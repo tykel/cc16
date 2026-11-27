@@ -81,7 +81,20 @@ int call_cross(int a, int b, int c) {
 "#;
     for lvl in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
         let (asm, _) = compile_str_to_asm("c.c", src, None, PpConfig::default(), lvl).unwrap();
-        assert!(asm.contains("push r8"), "call-crossing values should use callee-saved regs:\n{}", asm);
+        if lvl != OptLevel::O0 {
+            assert!(
+                asm.contains("push r8"),
+                "call-crossing SSA values at {:?} should use callee-saved regs:\n{}",
+                lvl,
+                asm
+            );
+        } else {
+            assert!(
+                asm.contains(", rf"),
+                "unpromoted -O0 locals should use v2.0 RF-relative loads/stores:\n{}",
+                asm
+            );
+        }
         assemble_with_as16(&asm, "call_cross");
     }
 }

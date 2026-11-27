@@ -4,27 +4,36 @@ use crate::backend::mir::*;
 use crate::frontend::types::align_up;
 use crate::ir::AllocaId;
 
-/// Finalizes the stack frame layout, resolves all symbolic `FrameAddr` slots,
-/// expands fused flag pseudos (`CmpSet`, `CmpImmSet`, `DrwSet`, `CmpBr`, `CmpImmBr`,
-/// `DrwBr`, `JumpTableBr`) *after* register allocation so no spill `ADDI` can corrupt `FLAGS`,
-/// and inserts minimal prologue/epilogue (`PUSH`/`POP` callee-saved on hardware `SP`,
-/// invariant `SUBI`/`ADDI RF, total_frame_size`).
+/// Finalizes the stack frame layout, resolves all symbolic `FrameAddr` / `LoadFrame` / `StoreFrame`
+/// slots to `RF + offset`, expands fused flag pseudos (`CmpSet`, `CmpImmSet`, `DrwSet`, `RectSet`,
+/// `CmpBr`, `CmpImmBr`, `DrwBr`, `RectBr`, `JumpTableBr`) using Chip16 v2.0 `set<cc>` after
+/// register allocation, and inserts minimal prologue/epilogue (`PUSH`/`POP` callee-saved on
+/// hardware `SP`, invariant `SUBI`/`ADDI RF, total_frame_size`).
 pub fn finalize_frame(func: &mut MFunc) {
     // 1. Compute static invariant-RF frame layout:
     //    [RF + 0 .. out_size)                     : pre-allocated outgoing call args
     //    [RF + out_size .. out_size + locals)     : local allocas
     //    [RF + out_size + locals .. total_size)   : IRC spill slots (2 bytes each)
     //    [RF + total_size ..]                     : caller's outgoing args (incoming overflow/byval/varargs)
-    // Collect only AllocaIds that are actually referenced by a surviving FrameAddr
     let mut used_allocas = std::collections::HashSet::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
-            if let MInst::FrameAddr {
-                slot: SlotRef::Local(aid),
-                ..
-            } = inst
-            {
-                used_allocas.insert(*aid);
+            match inst {
+                MInst::FrameAddr {
+                    slot: SlotRef::Local(aid),
+                    ..
+                }
+                | MInst::LoadFrame {
+                    slot: SlotRef::Local(aid),
+                    ..
+                }
+                | MInst::StoreFrame {
+                    slot: SlotRef::Local(aid),
+                    ..
+                } => {
+                    used_allocas.insert(*aid);
+                }
+                _ => {}
             }
         }
     }
@@ -58,7 +67,6 @@ pub fn finalize_frame(func: &mut MFunc) {
     let block_labels: Vec<String> = func.blocks.iter().map(|b| b.label.clone()).collect();
     let num_blocks = func.blocks.len();
     let callee_saved = func.used_callee_saved.clone();
-    let mut next_local_lbl = 0usize;
 
     // Share a single epilogue block when a function has multiple returns and a
     // non-trivial epilogue (>= 3 instructions), saving ~20-32 bytes per extra return.
@@ -105,23 +113,47 @@ pub fn finalize_frame(func: &mut MFunc) {
                         });
                     }
                 }
+                MInst::LoadFrame {
+                    dst,
+                    slot,
+                    offset,
+                    kind,
+                    volatile,
+                } => {
+                    let total_off = resolve_slot(slot).wrapping_add(offset);
+                    out.push(MInst::LoadReg {
+                        dst,
+                        base: Reg::Phys(REG_RF),
+                        offset: total_off,
+                        kind,
+                        volatile,
+                    });
+                }
+                MInst::StoreFrame {
+                    val,
+                    slot,
+                    offset,
+                    is_byte,
+                    volatile,
+                } => {
+                    let total_off = resolve_slot(slot).wrapping_add(offset);
+                    out.push(MInst::StoreReg {
+                        val,
+                        base: Reg::Phys(REG_RF),
+                        offset: total_off,
+                        is_byte,
+                        volatile,
+                    });
+                }
                 MInst::CmpSet {
                     pred,
                     dst,
                     lhs,
                     rhs,
                 } => {
-                    let done = format!("{}_s{}", func.blocks[bidx].label, next_local_lbl);
-                    next_local_lbl += 1;
                     let cc = CondCode::from_icmp(pred);
                     out.push(MInst::Cmp { lhs, rhs });
-                    out.push(MInst::Ldi { dst, imm: 1 });
-                    out.push(MInst::JmpCond {
-                        cond: cc,
-                        label: done.clone(),
-                    });
-                    out.push(MInst::Ldi { dst, imm: 0 });
-                    out.push(MInst::LocalLabel(done));
+                    out.push(MInst::SetCond { cond: cc, dst });
                 }
                 MInst::CmpImmSet {
                     pred,
@@ -129,29 +161,23 @@ pub fn finalize_frame(func: &mut MFunc) {
                     lhs,
                     imm,
                 } => {
-                    let done = format!("{}_s{}", func.blocks[bidx].label, next_local_lbl);
-                    next_local_lbl += 1;
                     let cc = CondCode::from_icmp(pred);
                     out.push(MInst::CmpImm { lhs, imm });
-                    out.push(MInst::Ldi { dst, imm: 1 });
-                    out.push(MInst::JmpCond {
-                        cond: cc,
-                        label: done.clone(),
-                    });
-                    out.push(MInst::Ldi { dst, imm: 0 });
-                    out.push(MInst::LocalLabel(done));
+                    out.push(MInst::SetCond { cond: cc, dst });
                 }
                 MInst::DrwSet { dst, x, y, ptr } => {
-                    let done = format!("{}_d{}", func.blocks[bidx].label, next_local_lbl);
-                    next_local_lbl += 1;
                     out.push(MInst::Drw { x, y, ptr });
-                    out.push(MInst::Ldi { dst, imm: 1 });
-                    out.push(MInst::JmpCond {
+                    out.push(MInst::SetCond {
                         cond: CondCode::C,
-                        label: done.clone(),
+                        dst,
                     });
-                    out.push(MInst::Ldi { dst, imm: 0 });
-                    out.push(MInst::LocalLabel(done));
+                }
+                MInst::RectSet { dst, x, y, color } => {
+                    out.push(MInst::Rect { x, y, color });
+                    out.push(MInst::SetCond {
+                        cond: CondCode::C,
+                        dst,
+                    });
                 }
                 other => out.push(other),
             }
@@ -172,7 +198,6 @@ pub fn finalize_frame(func: &mut MFunc) {
                 false_bb,
             } => {
                 if true_bb == next_bb_idx {
-                    // Fall through to true_bb: branch on inverted condition to false_bb!
                     let inv = pred.invert();
                     if inv == crate::ir::ICmpPred::Eq {
                         out.push(MInst::JmpEq {
@@ -252,6 +277,29 @@ pub fn finalize_frame(func: &mut MFunc) {
                     }
                 }
             }
+            MTerm::RectBr {
+                x,
+                y,
+                color,
+                hit_bb,
+                miss_bb,
+            } => {
+                out.push(MInst::Rect { x, y, color });
+                if hit_bb == next_bb_idx {
+                    out.push(MInst::JmpCond {
+                        cond: CondCode::Nc,
+                        label: block_labels[miss_bb].clone(),
+                    });
+                } else {
+                    out.push(MInst::JmpCond {
+                        cond: CondCode::C,
+                        label: block_labels[hit_bb].clone(),
+                    });
+                    if miss_bb != next_bb_idx {
+                        out.push(MInst::JmpLabel(block_labels[miss_bb].clone()));
+                    }
+                }
+            }
             MTerm::JumpTableBr {
                 val,
                 min_val,
@@ -295,9 +343,11 @@ pub fn finalize_frame(func: &mut MFunc) {
                     lhs: tmp1,
                     rhs: tmp2,
                 });
-                out.push(MInst::Ldm {
+                out.push(MInst::LoadReg {
                     dst: tmp1,
-                    addr: tmp1,
+                    base: tmp1,
+                    offset: 0,
+                    kind: LoadKind::Word,
                     volatile: false,
                 });
                 out.push(MInst::JmpReg(tmp1));

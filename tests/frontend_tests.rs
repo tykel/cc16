@@ -205,6 +205,9 @@ fn sema_rejects_unsupported_v1_types_and_bad_bitfields() {
 
     let (_, d4, _) = check_src("void f(void) { __c16_bgc(16); }");
     assert!(d4.has_errors());
+
+    let (_, d5, _) = check_src("void f(void) { __c16_snc(4); }");
+    assert!(d5.has_errors());
 }
 
 #[test]
@@ -213,14 +216,23 @@ fn sema_unsigned_literal_promotion_and_intrinsics() {
         r#"
 unsigned int big = 40000;
 int neg = (-32767 - 1);
-int draw_it(int x, int y, const void *spr) {
+int draw_it(int x, int y, const void *spr, int w, int h, int c, int ch, int ms) {
     __c16_cls();
     __c16_bgc(3);
+    __c16_bgc(c);
     __c16_spr(4, 8);
+    __c16_spr(w, h);
     __c16_flip(1, 0);
+    __c16_flip(x < 0, y < 0);
     __c16_snc(2);
-    unsigned int r = __c16_rnd(100);
-    return __c16_drw(x, y, spr) + (int)r;
+    __c16_snc(ch);
+    __c16_snd0c();
+    __c16_snp(440, 100);
+    __c16_snp(440, ms);
+    __c16_sng(0x12, 0xf284);
+    __c16_sng(c, ms);
+    unsigned int r = __c16_rnd(100) + __c16_rnd(w);
+    return __c16_drw(x, y, spr) + __c16_rect(x, y, c) + (int)r;
 }
 "#,
     );
