@@ -3,6 +3,36 @@ use std::collections::HashMap;
 use crate::backend::mir::*;
 
 /// Safe machine-level peephole optimizer running after frame finalization.
+/// Returns true iff `Z`/`N` flags produced right before `start` are definitely
+/// overwritten (or discarded by call/ret) before any instruction can read them.
+fn zn_flags_dead_from(insts: &[MInst], start: usize) -> bool {
+    for inst in &insts[start..] {
+        match inst {
+            // Instructions that read flags (must not drop an earlier flag producer)
+            MInst::JmpCond { .. }
+            | MInst::SetCond { .. }
+            | MInst::Cmov { .. }
+            | MInst::InlineAsm(_) => return false,
+            // Instructions that unconditionally overwrite Z and N without reading them
+            MInst::Cmp { .. }
+            | MInst::CmpImm { .. }
+            | MInst::AluImm { .. }
+            | MInst::Alu3 { .. }
+            | MInst::ShiftImm { .. }
+            | MInst::ShiftReg { .. }
+            | MInst::Not { .. }
+            | MInst::Neg { .. } => return true,
+            // ABI: flags are not live across call/ret
+            MInst::Call { .. } | MInst::Ret => return true,
+            // Jumps to other blocks: conservatively assume flags might be live
+            MInst::JmpLabel(_) | MInst::JmpReg(_) | MInst::JmpEq { .. } => return false,
+            // Flag-preserving instructions: keep scanning
+            _ => continue,
+        }
+    }
+    false
+}
+
 pub fn run_peephole(func: &mut MFunc) {
     // 1. Per-block peepholes
     for bidx in 0..func.blocks.len() {
@@ -106,7 +136,7 @@ pub fn run_peephole(func: &mut MFunc) {
                         },
                     ) = (ldbs_dst, &insts[i + 1], &insts[i + 2])
                     {
-                        if d1 == *d2 && d1 == *d3 {
+                        if d1 == *d2 && d1 == *d3 && zn_flags_dead_from(&insts, i + 3) {
                             out.push(insts[i].clone());
                             i += 3;
                             changed = true;
@@ -222,7 +252,17 @@ pub fn run_peephole(func: &mut MFunc) {
                         },
                     ) = (zero_ext_byte_dst, &insts[i + 1])
                     {
-                        if d1 == *d2 {
+                        let producer_already_set_zn = matches!(
+                            &insts[i],
+                            MInst::AluImm {
+                                op: AluOp::And,
+                                imm: 0x00FF,
+                                ..
+                            }
+                        );
+                        if d1 == *d2
+                            && (producer_already_set_zn || zn_flags_dead_from(&insts, i + 2))
+                        {
                             out.push(insts[i].clone());
                             i += 2;
                             changed = true;

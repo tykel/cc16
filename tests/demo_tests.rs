@@ -1503,7 +1503,8 @@ fn demo_raytrace_renders_cornell_box() {
     let mut vm = vm::Chip16Vm::from_c16(&rom).expect("load demo_raytrace.c16");
 
     let dump_dir = std::env::var("CC16_DUMP_DEMO_DIR").ok().map(PathBuf::from);
-    let target_rows = if dump_dir.is_some() { 240 } else { 2 };
+    // 3 progressive preview VBlanks (8x8, 4x4, 2x2) + 240 full-res 1x1 scanlines
+    let target_rows = if dump_dir.is_some() { 243 } else { 4 };
 
     let mut total_cycles: u64 = 0;
     let mut sp0 = 0u16;
@@ -1545,7 +1546,8 @@ fn demo_raytrace_renders_cornell_box() {
 
     // Verify rendered rows contain multiple distinct grayscale shades
     let mut used = [false; 16];
-    for y in 0..target_rows {
+    let check_rows = target_rows.min(240);
+    for y in 0..check_rows {
         for x in 0..320 {
             used[(vm.fg[y * 320 + x] & 0x0f) as usize] = true;
         }
@@ -1561,4 +1563,189 @@ fn demo_raytrace_renders_cornell_box() {
         let _ = std::fs::create_dir_all(dir);
         dump_ppm(&vm, &dir.join("raytrace_full.ppm"));
     }
+}
+
+#[test]
+fn demo_desktop_gui_mouse_and_keyboard() {
+    const MOD_CTRL: u8 = 1 << 0;
+    const MOD_SHIFT: u8 = 1 << 1;
+    const MOUSE_LEFT: u8 = 1 << 0;
+    const MOUSE_RIGHT: u8 = 1 << 1;
+
+    let rom = compile_example("demo_desktop.c", OptLevel::O2);
+    let mut vm = vm::Chip16Vm::from_c16(&rom).expect("load demo_desktop.c16");
+
+    // Helper: set all keyboard + mouse MMIO ports and run one frame to VBLNK
+    let mut max_frame_cycles = 0usize;
+    let mut sum_dirty_cycles = 0usize;
+    let mut dirty_frames = 0usize;
+
+    let boot_cycles = vm
+        .run_until_vblnk(4_000_000)
+        .expect("demo_desktop should finish boot and reach first VBLNK");
+    let sp0 = vm.sp;
+    let rf0 = vm.r[15];
+
+    let mut step = |vm: &mut vm::Chip16Vm,
+                    mx: u16,
+                    my: u16,
+                    mbtn: u8,
+                    mwhl: i8,
+                    keys: [u8; 3],
+                    mods: u8|
+     -> usize {
+        vm.write_u8(0xFFF4, keys[0]);
+        vm.write_u8(0xFFF5, keys[1]);
+        vm.write_u8(0xFFF6, keys[2]);
+        vm.write_u8(0xFFF7, mods);
+        vm.write_u16(0xFFF8, mx);
+        vm.write_u16(0xFFFA, my);
+        vm.write_u8(0xFFFC, mbtn);
+        vm.write_u8(0xFFFD, mwhl as u8);
+        let c = vm
+            .run_until_vblnk(200_000)
+            .expect("demo_desktop frame should hit VBLNK");
+        assert_eq!(vm.sp, sp0, "SP drifted");
+        assert_eq!(vm.r[15], rf0, "RF drifted");
+        max_frame_cycles = max_frame_cycles.max(c);
+        if c > 1000 {
+            sum_dirty_cycles += c;
+            dirty_frames += 1;
+        }
+        c
+    };
+
+    // Map ASCII char -> (USB HID Usage Page 0x07 scancode, shift_mod)
+    let ascii_to_hid = |ch: char| -> (u8, u8) {
+        match ch {
+            'a'..='z' => (0x04 + (ch as u8 - b'a'), 0),
+            'A'..='Z' => (0x04 + (ch as u8 - b'A'), MOD_SHIFT),
+            '1'..='9' => (0x1E + (ch as u8 - b'1'), 0),
+            '0' => (0x27, 0),
+            '\n' => (0x28, 0),
+            '\t' => (0x2B, 0),
+            ' ' => (0x2C, 0),
+            '-' => (0x2D, 0),
+            '=' => (0x2E, 0),
+            '+' => (0x2E, MOD_SHIFT),
+            '(' => (0x26, MOD_SHIFT),
+            ')' => (0x27, MOD_SHIFT),
+            '*' => (0x25, MOD_SHIFT),
+            '/' => (0x38, 0),
+            '.' => (0x37, 0),
+            ':' => (0x33, MOD_SHIFT),
+            _ => panic!("unsupported test char {:?}", ch),
+        }
+    };
+
+    let dump_dir = std::env::var("CC16_DUMP_DEMO_DIR").ok().map(PathBuf::from);
+    if let Some(dir) = &dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    // 1. Initial frame with mouse at (160, 120)
+    step(&mut vm, 160, 120, 0, 0, [0, 0, 0], 0);
+    let fg_boot = vm.fg.clone();
+    if let Some(dir) = &dump_dir {
+        dump_ppm(&vm, &dir.join("desktop_0_boot.ppm"));
+    }
+
+    // Verify rich multi-color GUI rendered
+    let mut used = [false; 16];
+    for &p in &vm.fg {
+        used[(p & 0x0f) as usize] = true;
+    }
+    let distinct = used.iter().filter(|&&b| b).count();
+    assert!(distinct >= 8, "expected >= 8 colors in desktop GUI, got {}", distinct);
+
+    // 2. Type commands in Terminal: `help\n`, `calc (12+8)*3\n`, `matrix\n`
+    for cmd in ["help\n", "calc (12+8)*3\n", "matrix\n"] {
+        for ch in cmd.chars() {
+            let (hid, mods) = ascii_to_hid(ch);
+            step(&mut vm, 160, 120, 0, 0, [hid, 0, 0], mods);
+            step(&mut vm, 160, 120, 0, 0, [0, 0, 0], 0);
+        }
+    }
+    assert_ne!(vm.fg, fg_boot, "terminal output should visually update framebuffer");
+    if let Some(dir) = &dump_dir {
+        dump_ppm(&vm, &dir.join("desktop_1_cmds.ppm"));
+    }
+
+    // 3. Scroll terminal up with mouse wheel while hovering Terminal (140, 80)
+    let fg_before_scroll = vm.fg.clone();
+    step(&mut vm, 140, 80, 0, 3, [0, 0, 0], 0);
+    assert_ne!(vm.fg, fg_before_scroll, "mouse scroll wheel should scroll terminal history");
+
+    // 4. Drag Terminal titlebar from (100, 15) -> (108, 22) to move window slightly right/down
+    //    (keeps left desktop icons completely unobstructed!)
+    let fg_before_move = vm.fg.clone();
+    step(&mut vm, 100, 15, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 108, 22, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 108, 22, 0, 0, [0, 0, 0], 0);
+    assert_ne!(vm.fg, fg_before_move, "dragging titlebar should move terminal window");
+
+    // 5. Drag Terminal bottom-right resize grip to resize smaller!
+    //    Terminal moved from (46,10) by (+8,+7) -> (54,17), w=204, h=112 -> BR corner at (258, 129)
+    let fg_before_resize = vm.fg.clone();
+    step(&mut vm, 254, 125, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 204, 152, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 204, 152, 0, 0, [0, 0, 0], 0);
+    assert_ne!(vm.fg, fg_before_resize, "dragging BR grip should resize terminal");
+    if let Some(dir) = &dump_dir {
+        dump_ppm(&vm, &dir.join("desktop_2_moved_resized.ppm"));
+    }
+
+    // 6. Click desktop icon PAINT at (20, 50) to open Paint Pad, draw a stroke, and hold 3 keys + Ctrl+Shift + Gamepad!
+    step(&mut vm, 20, 50, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 20, 50, 0, 0, [0, 0, 0], 0);
+    // Paint window opens at (180, 10); canvas starts at (186, 40). Draw a bright yellow diagonal line!
+    // Click yellow swatch (idx 4 -> x = 180 + 4 + 4*8 + 4 = 220, y = 10 + 12 + 6 = 28)
+    step(&mut vm, 220, 28, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 220, 28, 0, 0, [0, 0, 0], 0);
+    // Drag on canvas from (198, 52) to (270, 94)
+    step(&mut vm, 198, 52, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 234, 74, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 270, 94, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 270, 94, 0, 0, [0, 0, 0], 0);
+
+    // Hold 3 simultaneous keys (A, S, D = 0x04, 0x16, 0x07) + CTRL|SHIFT + Pad 1 (Up|Right|Start|A) + Pad 2 (B)
+    let fg_before_pad = vm.fg.clone();
+    vm.write_u16(0xFFF0, (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6)); // Up + Right + Start + A
+    vm.write_u16(0xFFF2, 1 << 7); // Pad 2 B (0x80)
+    step(&mut vm, 240, 180, 0, 2, [0x04, 0x16, 0x07], MOD_CTRL | MOD_SHIFT);
+    assert_ne!(vm.fg, fg_before_pad, "gamepad + rollover state should update IO-MON");
+    if let Some(dir) = &dump_dir {
+        dump_ppm(&vm, &dir.join("desktop_3_paint_iomon.ppm"));
+    }
+    vm.write_u16(0xFFF0, 0);
+    vm.write_u16(0xFFF2, 0);
+    step(&mut vm, 240, 180, 0, 0, [0, 0, 0], 0);
+
+    // 7. Right-click empty desktop at (90, 180) to open context menu & hover item 3 ("Next Theme")
+    step(&mut vm, 90, 180, MOUSE_RIGHT, 0, [0, 0, 0], 0);
+    step(&mut vm, 90, 180, 0, 0, [0, 0, 0], 0);
+    // Menu clamped to y = 222 - 70 = 152; hover item 3 at y = 152 + 2 + 3*11 + 5 = 192
+    step(&mut vm, 120, 192, 0, 0, [0, 0, 0], 0);
+    if let Some(dir) = &dump_dir {
+        dump_ppm(&vm, &dir.join("desktop_4_context_menu.ppm"));
+    }
+    // Click "Next Theme" -> switches from teal (theme 0) to slate (theme 1)!
+    let pal0 = vm.palette;
+    step(&mut vm, 120, 192, MOUSE_LEFT, 0, [0, 0, 0], 0);
+    step(&mut vm, 120, 192, 0, 0, [0, 0, 0], 0);
+    assert_ne!(vm.palette, pal0, "clicking Next Theme in context menu should switch palette");
+
+    let avg_dirty = sum_dirty_cycles / dirty_frames.max(1);
+    eprintln!(
+        "[demo_desktop -O2] rom={} B, boot={} cyc, dirty_avg={}/frame, max={}/frame (60Hz=16666)",
+        rom.len(),
+        boot_cycles,
+        avg_dirty,
+        max_frame_cycles
+    );
+    assert!(
+        max_frame_cycles <= 16_666,
+        "demo_desktop exceeded 60Hz 1MHz cycle budget: {} > 16666",
+        max_frame_cycles
+    );
 }

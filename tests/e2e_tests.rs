@@ -448,6 +448,31 @@ int main(void) {
 }
 
 #[test]
+fn e2e_peephole_preserves_flags_for_bool_arg_after_setcond() {
+    // Regression: peephole must not drop `andi rX, 0x00ff` after `setz rX`
+    // when a subsequent `setnz`/`jnz` relies on the Z flag produced by `andi`.
+    let src = r#"
+#include <stdbool.h>
+#include <stdint.h>
+
+static uint16_t check_zero(uint16_t x, bool is_zero) {
+    return is_zero ? (uint16_t)(x + 100u) : x;
+}
+
+int main(void) {
+    uint16_t sum = 0u;
+    uint8_t i;
+    for (i = 0u; i <= 5u; i++) {
+        sum = (uint16_t)(sum + check_zero((uint16_t)i, i == 0u));
+    }
+    /* i=0 -> 100, i=1..5 -> 1+2+3+4+5 = 15, total = 115 */
+    return (int)sum;
+}
+"#;
+    assert_return_all_opts(src, 115);
+}
+
+#[test]
 fn e2e_examples_compile_and_link_all_opt_levels() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for ex in ["hello_sprite.c", "pong.c"] {
