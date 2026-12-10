@@ -61,9 +61,78 @@ fn lazy_archive_linking_keeps_trivial_rom_tiny() {
     let size = fs::metadata(&rom).unwrap().len();
     let _ = fs::remove_dir_all(&dir);
 
-    // 16B header + 16B crt0 + 8B main (`ldi r0, 0x002a; ret`) = 40 bytes!
+    // 16B header + 12B crt0 + 8B main (`ldi r0, 0x002a; ret`) = 36 bytes!
     // Must NOT pull in unused stdio/malloc/string!
-    assert!(size <= 64, "trivial ROM should be tiny (got {} bytes)", size);
+    assert_eq!(size, 36, "trivial ROM should be 36 bytes (got {} bytes)", size);
+}
+
+#[test]
+fn crt0_init_sp_flag_controls_sp_initialization() {
+    let id = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cc16_init_sp_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("tiny.c");
+    let rom_default = dir.join("default.c16");
+    let rom_init_sp = dir.join("init_sp.c16");
+    fs::write(&src, "int main(void) { return 42; }\n").unwrap();
+
+    run_driver(&CliOptions {
+        inputs: vec![src.clone()],
+        output: Some(rom_default.clone()),
+        mode: CompileMode::Link,
+        opt_level: OptLevel::O2,
+        ..CliOptions::default()
+    })
+    .unwrap();
+
+    run_driver(&CliOptions {
+        inputs: vec![src],
+        output: Some(rom_init_sp.clone()),
+        mode: CompileMode::Link,
+        opt_level: OptLevel::O2,
+        init_sp: true,
+        ..CliOptions::default()
+    })
+    .unwrap();
+
+    let default_bytes = fs::read(&rom_default).unwrap();
+    let init_sp_bytes = fs::read(&rom_init_sp).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    // Default crt0: 16B header + 12B crt0 (`ldi rf, 0xfdf0; call _main; jmp .halt`) + 8B main = 36B
+    assert_eq!(default_bytes.len(), 36);
+    assert_eq!(&default_bytes[16..20], &[0x20, 0x0f, 0xf0, 0xfd]);
+
+    // --init-sp crt0: 16B header + 16B crt0 (`ldi sp, 0xfdf0; ldi rf, 0xfdf0; ...`) + 8B main = 40B
+    assert_eq!(init_sp_bytes.len(), 40);
+    assert_eq!(&init_sp_bytes[16..20], &[0x21, 0x00, 0xf0, 0xfd]);
+    assert_eq!(&init_sp_bytes[20..24], &[0x20, 0x0f, 0xf0, 0xfd]);
+}
+
+#[test]
+fn snapshot_malloc_uses_static_heap_brk_init() {
+    let sysroot = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sysroot");
+    let pp_cfg = PpConfig {
+        sys_include_dirs: vec![sysroot.join("include")],
+        ..PpConfig::default()
+    };
+    let (asm, _) = cc16::driver::compile_c_file(
+        &sysroot.join("runtime").join("malloc.c"),
+        &pp_cfg,
+        OptLevel::O2,
+    )
+    .unwrap();
+
+    assert!(
+        asm.contains("dw ___heap_start"),
+        "expected static relocation for heap_brk:\n{}",
+        asm
+    );
+    assert!(
+        !asm.contains("heap_init"),
+        "malloc.c should not emit runtime heap_init:\n{}",
+        asm
+    );
 }
 
 #[test]

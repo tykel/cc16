@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Linked last by heap_end.s (symbol `___heap_start`) */
+/* Synthesized 4-byte aligned at end of ROM+BSS by ld16 (symbol `___heap_start`) */
 extern uint8_t __heap_start[];
 
 #define HEAP_STACK_GUARD 256u
@@ -14,19 +14,12 @@ typedef struct HeapBlock {
 } HeapBlock;
 
 static HeapBlock *heap_head = NULL;
-static uintptr_t heap_brk = 0;
-
-static void heap_init(void) {
-    if (heap_brk == 0) {
-        heap_brk = ((uintptr_t)__heap_start + 3u) & ~3u;
-    }
-}
+static uintptr_t heap_brk = (uintptr_t)__heap_start;
 
 void *malloc(size_t size) {
     if (size == 0) {
         return NULL;
     }
-    heap_init();
     uint16_t need = (uint16_t)((size + 1u) & ~1u);
 
     /* First-fit scan with optional splitting */

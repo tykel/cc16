@@ -35,6 +35,7 @@ pub struct CliOptions {
     pub emit_ir: bool,
     pub raw: bool,
     pub nostdlib: bool,
+    pub init_sp: bool,
     pub no_gc_sections: bool,
     pub stack_reserve: Option<u32>,
     pub map_path: Option<PathBuf>,
@@ -61,6 +62,7 @@ impl Default for CliOptions {
             emit_ir: false,
             raw: false,
             nostdlib: false,
+            init_sp: false,
             no_gc_sections: false,
             stack_reserve: None,
             map_path: None,
@@ -98,6 +100,7 @@ Options:
   --ld16 <path>        Path to ld16 linker binary
   --sysroot <dir>      Path to cc16 sysroot containing include/ and runtime/
   -nostdlib            Do not link crt0/libcc16.a16 automatically
+  --init-sp            Initialize hardware SP to 0xFDF0 in crt0 (off by default)
   -Wall                Enable extra warnings
   -h, --help           Display this help text
   --version            Display compiler version
@@ -131,6 +134,7 @@ where
             "--emit-ir" => opts.emit_ir = true,
             "-r" | "--raw" => opts.raw = true,
             "-nostdlib" => opts.nostdlib = true,
+            "--init-sp" => opts.init_sp = true,
             "--no-gc-sections" => opts.no_gc_sections = true,
             "-Wall" => opts.wall = true,
             "-o" => {
@@ -482,5 +486,9 @@ mod tests {
         assert_eq!(opts.map_path, Some(PathBuf::from("out.map")));
         assert!(opts.no_gc_sections);
         assert_eq!(opts.stack_reserve, Some(512));
+        assert!(!opts.init_sp);
+
+        let opts_sp = parse_args(["--init-sp", "main.c"]).unwrap();
+        assert!(opts_sp.init_sp);
     }
 }

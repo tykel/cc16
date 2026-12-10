@@ -329,6 +329,39 @@ _asm_double:
 }
 
 #[test]
+fn e2e_init_sp_recovers_from_dirty_sp() {
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cc16_init_sp_e2e_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.c");
+    let rom_path = dir.join("out.c16");
+    fs::write(
+        &src,
+        "int helper(int x) { return x * 3; }\nint main(void) { return helper(14); }\n",
+    )
+    .unwrap();
+
+    run_driver(&CliOptions {
+        inputs: vec![src],
+        output: Some(rom_path.clone()),
+        mode: CompileMode::Link,
+        opt_level: OptLevel::O2,
+        init_sp: true,
+        ..CliOptions::default()
+    })
+    .unwrap();
+    let rom = fs::read(&rom_path).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut vm = Chip16Vm::from_c16(&rom).unwrap();
+    vm.sp = 0x1234; // Simulate soft-reset or non-compliant VM SP state
+    vm.run_until_halt(200_000).unwrap();
+    assert_eq!(vm.r[0], 42);
+    assert_eq!(vm.sp, 0xFDF0);
+    assert_eq!(vm.r[15], 0xFDF0);
+}
+
+#[test]
 fn e2e_drw_collision_flag_intrinsic() {
     assert_return_all_opts(
         r#"

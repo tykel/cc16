@@ -62,12 +62,16 @@ fn hash_file_meta(mut h: u64, path: &Path) -> u64 {
     h
 }
 
-fn sysroot_cache_key(
-    sr: &Path,
-    as16: &Path,
-    ld16: &Path,
-    opt_level: OptLevel,
-) -> u64 {
+fn crt0_cache_key(crt0_path: &Path, as16: &Path) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    h = hash_file_meta(h, as16);
+    if let Ok(exe) = std::env::current_exe() {
+        h = hash_file_meta(h, &exe);
+    }
+    hash_file_meta(h, crt0_path)
+}
+
+fn lib_cache_key(sr: &Path, as16: &Path, ld16: &Path, opt_level: OptLevel) -> u64 {
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
     h = fnv1a_update(
         h,
@@ -83,7 +87,6 @@ fn sysroot_cache_key(
         h = hash_file_meta(h, &exe);
     }
     let rt_dir = sr.join("runtime");
-    h = hash_file_meta(h, &rt_dir.join("crt0.s"));
     for &(fname, _) in RUNTIME_ARCHIVE_UNITS {
         h = hash_file_meta(h, &rt_dir.join(fname));
     }
@@ -120,67 +123,79 @@ fn ensure_sysroot_runtime(
     as16: &Path,
     ld16: &Path,
     opt_level: OptLevel,
+    init_sp: bool,
     tmp_dir: &Path,
 ) -> Result<(PathBuf, PathBuf), String> {
     let cache_dir = std::env::temp_dir().join("cc16_sysroot_cache");
     let _ = fs::create_dir_all(&cache_dir);
 
-    let key = sysroot_cache_key(sr, as16, ld16, opt_level);
-    let cached_crt0 = cache_dir.join(format!("crt0_{:016x}.o16", key));
-    let cached_lib = cache_dir.join(format!("libcc16_{:016x}.a16", key));
-
-    if cached_crt0.is_file() && cached_lib.is_file() {
-        return Ok((cached_crt0, cached_lib));
-    }
-
     let rt_dir = sr.join("runtime");
-    let inc_dir = sr.join("include");
-    let rt_pp_cfg = PpConfig {
-        sys_include_dirs: if inc_dir.is_dir() {
-            vec![inc_dir]
+    let crt0_src = rt_dir.join(if init_sp { "crt0_init_sp.s" } else { "crt0.s" });
+    let crt0_key = crt0_cache_key(&crt0_src, as16);
+    let lib_key = lib_cache_key(sr, as16, ld16, opt_level);
+    let cached_crt0 = cache_dir.join(format!("crt0_{:016x}.o16", crt0_key));
+    let cached_lib = cache_dir.join(format!("libcc16_{:016x}.a16", lib_key));
+
+    let crt0_out = if cached_crt0.is_file() {
+        cached_crt0
+    } else {
+        let tmp_crt0 = tmp_dir.join("crt0.o16");
+        run_as16_compile(as16, &crt0_src, &tmp_crt0)?;
+        let _ = publish_cache_file(&tmp_crt0, &cached_crt0);
+        if cached_crt0.is_file() {
+            cached_crt0
         } else {
-            Vec::new()
-        },
-        ..PpConfig::default()
+            tmp_crt0
+        }
     };
 
-    let tmp_crt0 = tmp_dir.join("crt0.o16");
-    run_as16_compile(as16, &rt_dir.join("crt0.s"), &tmp_crt0)?;
-
-    let mut archive_objs: Vec<PathBuf> = Vec::new();
-    for (u_idx, &(fname, is_c)) in RUNTIME_ARCHIVE_UNITS.iter().enumerate() {
-        let src_path = rt_dir.join(fname);
-        if !src_path.is_file() {
-            continue;
-        }
-        let stem = Path::new(fname)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("rt");
-        let obj_path = tmp_dir.join(format!("{}.o16", stem));
-        if is_c {
-            let (asm, _) = compile_c_file(&src_path, &rt_pp_cfg, opt_level)?;
-            let s_path = tmp_dir.join(format!("rt_{}.s", u_idx));
-            fs::write(&s_path, asm)
-                .map_err(|e| format!("write '{}': {}", s_path.display(), e))?;
-            run_as16_compile(as16, &s_path, &obj_path)?;
-        } else {
-            run_as16_compile(as16, &src_path, &obj_path)?;
-        }
-        archive_objs.push(obj_path);
-    }
-
-    let tmp_lib = tmp_dir.join("libcc16.a16");
-    run_ld16_archive(ld16, &archive_objs, &tmp_lib)?;
-
-    let _ = publish_cache_file(&tmp_crt0, &cached_crt0);
-    let _ = publish_cache_file(&tmp_lib, &cached_lib);
-
-    if cached_crt0.is_file() && cached_lib.is_file() {
-        Ok((cached_crt0, cached_lib))
+    let lib_out = if cached_lib.is_file() {
+        cached_lib
     } else {
-        Ok((tmp_crt0, tmp_lib))
-    }
+        let inc_dir = sr.join("include");
+        let rt_pp_cfg = PpConfig {
+            sys_include_dirs: if inc_dir.is_dir() {
+                vec![inc_dir]
+            } else {
+                Vec::new()
+            },
+            ..PpConfig::default()
+        };
+
+        let mut archive_objs: Vec<PathBuf> = Vec::new();
+        for (u_idx, &(fname, is_c)) in RUNTIME_ARCHIVE_UNITS.iter().enumerate() {
+            let src_path = rt_dir.join(fname);
+            if !src_path.is_file() {
+                continue;
+            }
+            let stem = Path::new(fname)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("rt");
+            let obj_path = tmp_dir.join(format!("{}.o16", stem));
+            if is_c {
+                let (asm, _) = compile_c_file(&src_path, &rt_pp_cfg, opt_level)?;
+                let s_path = tmp_dir.join(format!("rt_{}.s", u_idx));
+                fs::write(&s_path, asm)
+                    .map_err(|e| format!("write '{}': {}", s_path.display(), e))?;
+                run_as16_compile(as16, &s_path, &obj_path)?;
+            } else {
+                run_as16_compile(as16, &src_path, &obj_path)?;
+            }
+            archive_objs.push(obj_path);
+        }
+
+        let tmp_lib = tmp_dir.join("libcc16.a16");
+        run_ld16_archive(ld16, &archive_objs, &tmp_lib)?;
+        let _ = publish_cache_file(&tmp_lib, &cached_lib);
+        if cached_lib.is_file() {
+            cached_lib
+        } else {
+            tmp_lib
+        }
+    };
+
+    Ok((crt0_out, lib_out))
 }
 
 pub fn run_driver(opts: &CliOptions) -> Result<(), String> {
@@ -309,8 +324,14 @@ pub fn run_driver(opts: &CliOptions) -> Result<(), String> {
                 let sr = sysroot.ok_or_else(|| {
                     "could not locate cc16 sysroot (pass --sysroot <dir> or -nostdlib)".to_string()
                 })?;
-                let (crt0_obj, libcc16) =
-                    ensure_sysroot_runtime(&sr, &as16, &ld16, opts.opt_level, &tmp.0)?;
+                let (crt0_obj, libcc16) = ensure_sysroot_runtime(
+                    &sr,
+                    &as16,
+                    &ld16,
+                    opts.opt_level,
+                    opts.init_sp,
+                    &tmp.0,
+                )?;
                 link_inputs.push(crt0_obj);
                 link_inputs.extend(user_inputs);
                 stdlib_archive = Some(libcc16);
